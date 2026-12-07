@@ -38,6 +38,21 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
  private String files,base,screenMode;
  private volatile long lastFrames=-1;
  private float lastObservedRefresh=-1;
+ /** Download/InFamousSecondSonAndroidPort/iss-latest.log: the running game's output, readable in
+  * the Files app and over adb for crash reports (iss-previous.log holds the run before). Falls back
+  * to the app's external files directory when shared storage is not writable. */
+ private File sharedLogFile(){
+  File dir=new File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),"InFamousSecondSonAndroidPort");
+  if(!dir.isDirectory()&&!dir.mkdirs()){File ext=getExternalFilesDir(null);dir=ext!=null?ext:new File(files);}
+  return new File(dir,"iss-latest.log");
+ }
+ private Writer sharedLog(){
+  try{
+   File latest=sharedLogFile(),previous=new File(latest.getParentFile(),"iss-previous.log");
+   if(latest.isFile()){previous.delete();latest.renameTo(previous);}
+   return new BufferedWriter(new OutputStreamWriter(new FileOutputStream(latest),StandardCharsets.UTF_8));
+  }catch(Exception e){record("Shared log unavailable: "+e.getMessage());return new StringWriter();}
+ }
  private synchronized void record(String line){
   try(FileOutputStream f=new FileOutputStream(new File(files,"iss.log"),true)){
    f.write(("[Bionic] "+line+"\n").getBytes(StandardCharsets.UTF_8));
@@ -166,13 +181,14 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
      }
      try{
      try(BufferedReader in=new BufferedReader(new InputStreamReader(game.getInputStream(),StandardCharsets.UTF_8));
-         BufferedWriter out=new BufferedWriter(new OutputStreamWriter(new FileOutputStream(new File(files,"iss.log"),true),StandardCharsets.UTF_8))){
+         BufferedWriter out=new BufferedWriter(new OutputStreamWriter(new FileOutputStream(new File(files,"iss.log"),true),StandardCharsets.UTF_8));
+         Writer shared=sharedLog()){
       String line; boolean booting=true;
       while((line=in.readLine())!=null){
-       out.write(line);out.newLine();
-       if(!booting && !in.ready())out.flush();
+       out.write(line);out.newLine();shared.write(line);shared.write('\n');
+       if(!booting && !in.ready()){out.flush();shared.flush();}
        if(booting){
-        out.flush();
+        out.flush();shared.flush();
         if(line.startsWith("GPU: window"))bootMessage("Vulkan pronto. Carregando o jogo…");
         else if(line.startsWith("Starting linked module"))bootMessage("Inicializando os módulos do jogo…");
         else if(line.startsWith("AOT: image checked"))bootMessage("Código ARM64 carregado. Aguardando vídeo…");
@@ -181,8 +197,7 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
       }
      }
      int exit=game.waitFor();record("Bionic game exited "+exit);
-     // A copy adb can read (Android/data/<app>/files/iss.log), for crash reports without Export log.
-     try{File ext=getExternalFilesDir(null);if(ext!=null)java.nio.file.Files.copy(new File(files,"iss.log").toPath(),new File(ext,"iss.log").toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);}catch(Exception copyFailed){}
+     try(Writer shared=new OutputStreamWriter(new FileOutputStream(sharedLogFile(),true),StandardCharsets.UTF_8)){shared.write("Game exited "+exit+"\n");}catch(Exception logFailed){}
      if(!destroyed&&!restarting)error(AppLanguage.text("Game stopped (","O jogo parou (")+exit+AppLanguage.text("). Export log.","). Exporte o log."));
      }finally{
       // Hold the save lock until the native writer has actually exited, even on Activity teardown.
