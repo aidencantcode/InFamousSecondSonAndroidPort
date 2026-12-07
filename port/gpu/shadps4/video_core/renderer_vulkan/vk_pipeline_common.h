@@ -6,6 +6,7 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/descriptor_template_data.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -92,6 +93,7 @@ public:
                        const Shader::PushData& push_data) const;
 
 protected:
+    void BuildDescriptorTemplate(std::span<const vk::DescriptorSetLayoutBinding> bindings);
     [[nodiscard]] std::string GetDebugString() const;
 
     /// tlg: TLG_WAVE_STATS=1: logs the subgroup width the driver compiled each stage of
@@ -120,6 +122,10 @@ protected:
     vk::UniquePipeline pipeline;
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
+    DescriptorTemplateData descriptor_template_data;
+    std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
+    vk::UniqueDescriptorUpdateTemplate descriptor_update_template;
+    PFN_vkCmdPushDescriptorSetWithTemplateKHR push_descriptor_template{};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     bool is_compute;

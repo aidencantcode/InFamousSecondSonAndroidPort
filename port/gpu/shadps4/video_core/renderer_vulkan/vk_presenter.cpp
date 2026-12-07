@@ -1,3 +1,6 @@
+#ifdef __ANDROID__
+#include "iss_lsfg.h"
+#endif
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -12,11 +15,14 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_ahb_acquire_wait.h"
 #include "tlg_overlay.h"
+#include "iss_bionic_perf.h"
 #include "tlg_settings.h"
 #include "tlg_graphics.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_capture_host_read.h"
 #include "video_core/renderer_vulkan/vk_warmup_inbox.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
@@ -155,6 +161,42 @@ static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_widt
     return vk::Rect2D{{offset_x, offset_y}, {dst_width, dst_height}};
 }
 
+[[nodiscard]] vk::ImageBlit MakeImageBlitFit(s32 frame_width, s32 frame_height, s32 swapchain_width,
+                                             s32 swapchain_height) {
+    const auto& dst_rect = FitImage(frame_width, frame_height, swapchain_width, swapchain_height);
+
+    return MakeImageBlit(frame_width, frame_height, dst_rect.extent.width, dst_rect.extent.height,
+                         dst_rect.offset.x, dst_rect.offset.y);
+}
+
+// Clear letterbox bars on every acquired image, including recycled AHB images.
+static void BlitPresentedFrame(vk::CommandBuffer cmdbuf, vk::Image source, vk::Image destination,
+                               s32 width, s32 height, vk::Extent2D extent,
+                               const vk::ImageSubresourceRange& color_range) {
+    const auto fit = FitImage(width, height, extent.width, extent.height);
+    const bool full = fit.offset.x == 0 && fit.offset.y == 0 &&
+        fit.extent.width == extent.width && fit.extent.height == extent.height;
+    const bool one_to_one = fit.extent.width == u32(width) && fit.extent.height == u32(height);
+    const bool optimize = SkipPresentClear();
+    if (!(full && optimize)) {
+        const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+        cmdbuf.clearColorImage(destination, vk::ImageLayout::eTransferDstOptimal, black, color_range);
+        const vk::MemoryBarrier clear_done{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eTransfer,
+                               vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+    }
+    cmdbuf.blitImage(source, vk::ImageLayout::eTransferSrcOptimal, destination,
+                     vk::ImageLayout::eTransferDstOptimal,
+                     MakeImageBlit(width, height, fit.extent.width, fit.extent.height,
+                                   fit.offset.x, fit.offset.y),
+                     optimize && one_to_one ? vk::Filter::eNearest : vk::Filter::eLinear);
+}
+
+
 // tlg: screenshot capture and ImGui overlays removed; the port presents directly.
 
 Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_)
@@ -162,9 +204,18 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
       draw_scheduler{instance, true}, present_scheduler{instance}, flip_scheduler{instance},
-      swapchain{instance, window}, runtime{instance, draw_scheduler},
+#ifdef __ANDROID__
+      lsfg{Lsfg::Create(instance, lsfg_requested)},
+      swapchain{instance, window, lsfg ? lsfg->Multiplier() : 0},
+#else
+      swapchain{instance, window},
+#endif
+      runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
+#ifdef __ANDROID__
+    ApplyLsfgOutputMode();
+#endif
     const u32 num_images = swapchain.GetImageCount();
     const vk::Device device = instance.GetDevice();
 
@@ -179,7 +230,9 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         free_queue.push(&frame);
     }
 
+#ifndef ISS_ANDROID_BIONIC
     fsr_pass.Create(device, instance.GetAllocator(), num_images);
+#endif
     pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
     TlgOverlay::Init(instance, swapchain.GetSurfaceFormat().format, num_images);
 
@@ -246,6 +299,9 @@ Presenter::~Presenter() {
 
     draw_scheduler.Finish();
     present_scheduler.Finish();
+#ifdef __ANDROID__
+    lsfg.reset();
+#endif
     flip_scheduler.Finish();
     Check(draw_scheduler.CommandBuffer().reset());
     Check(present_scheduler.CommandBuffer().reset());
@@ -400,9 +456,9 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
 }
 
 // tlg: raw copy of an image for TLG_FRAME_DUMP_TRIGGER, written once the GPU is done.
-static void DumpRaw(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
+static bool DumpRaw(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
                     vk::Image image, vk::ImageLayout layout, u32 w, u32 h, const char* name,
-                    int index) {
+                    int index, u32 offset_x = 0, u32 offset_y = 0, bool trace = false) {
     const VkBufferCreateInfo buffer_ci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                        .size = VkDeviceSize(w) * h * 4,
                                        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -414,15 +470,19 @@ static void DumpRaw(const Instance& instance, Scheduler& scheduler, vk::CommandB
     VmaAllocationInfo info{};
     if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &buffer, &allocation,
                         &info) != VK_SUCCESS) {
-        return;
+        return false;
     }
     cmdbuf.copyImageToBuffer(image, layout, buffer,
                              vk::BufferImageCopy{.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                                                 .imageOffset = {s32(offset_x), s32(offset_y), 0},
                                                  .imageExtent = {w, h, 1}});
+    CaptureHostReadBarrier(cmdbuf, vk::Buffer(buffer), buffer_ci.size);
     const char* dir = std::getenv("TLG_DUMP_DIR");
     char path[512];
-    std::snprintf(path, sizeof(path), "%s/%s_%03d_%ux%u.raw", dir && *dir ? dir : "out/dump", name,
-                  index, w, h);
+    if (trace)
+        std::snprintf(path, sizeof(path), "%s/f%03d_%s_%ux%u_rgba.raw", dir && *dir ? dir : "out/dump", index, name, w, h);
+    else
+        std::snprintf(path, sizeof(path), "%s/%s_%03d_%ux%u.raw", dir && *dir ? dir : "out/dump", name, index, w, h);
     scheduler.DeferPriorityOperation([allocator = instance.GetAllocator(), buffer, allocation, info,
                                       size = buffer_ci.size, file = std::string{path}] {
         vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
@@ -432,7 +492,44 @@ static void DumpRaw(const Instance& instance, Scheduler& scheduler, vk::CommandB
         }
         vmaDestroyBuffer(allocator, buffer, allocation);
     });
+    return true;
 }
+
+#ifdef ISS_ANDROID_BIONIC
+// Copy before the existing FOREIGN queue-family handoff, while this queue owns the AHB.
+static void CaptureAhb(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmd,
+                       Swapchain& swapchain, Frame& frame) {
+    if (frame.capture_index < 0 || frame.capture_serial == frame.captured_ahb_serial) return;
+    frame.captured_ahb_serial = frame.capture_serial;
+    const auto extent = swapchain.GetExtent();
+    const auto crop = IssTemporalCapture::Center(extent.width, extent.height);
+    const char* status = "unsupported";
+    if (swapchain.CaptureSupported()) {
+        const vk::ImageMemoryBarrier ready{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = swapchain.Image(),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, ready);
+        const bool copied = DumpRaw(instance, scheduler, cmd, swapchain.Image(),
+            vk::ImageLayout::eTransferSrcOptimal, crop.width, crop.height, "trace_ahb",
+            frame.capture_index, crop.x, crop.y, true);
+        auto restore = ready;
+        restore.srcAccessMask = vk::AccessFlagBits::eTransferRead;
+        restore.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+        restore.oldLayout = vk::ImageLayout::eTransferSrcOptimal;
+        restore.newLayout = vk::ImageLayout::eTransferDstOptimal;
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, restore);
+        status = copied ? "copied" : "allocation_failed";
+    }
+    swapchain.SetCaptureToken(frame.capture_index, frame.capture_serial, status, crop.x, crop.y, crop.width, crop.height, frame.width, frame.height);
+}
+#endif
 
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
@@ -466,6 +563,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 
     Frame* frame = GetRenderFrame();
+#ifdef ISS_ANDROID_BIONIC
+    frame->capture_index = upscaled ? display.capture_index : -1;
+    frame->capture_serial = upscaled ? display.capture_serial : 0;
+#endif
 
     const auto frame_subresources = vk::ImageSubresourceRange{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -544,9 +645,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     // tlg: FSR 1, RCAS and its strength come from the in-game menu, every frame.
     const auto& graphics = TlgSettings::Get();
+#ifdef ISS_ANDROID_BIONIC
+    fsr_settings.enable = false;
+    fsr_settings.use_rcas = false;
+#else
     fsr_settings.enable = graphics.fsr1;
     fsr_settings.use_rcas = graphics.rcas;
     fsr_settings.rcas_attenuation = TlgGraphics::RcasAttenuation(graphics.rcas_strength);
+#endif
     TlgSettings::Get().image_width = int(image_size.width);
     TlgSettings::Get().image_height = int(image_size.height);
     TlgSettings::Get().window_width = int(frame->width);
@@ -555,8 +661,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         fsr_settings.use_rcas &&
         TlgGraphics::FsrPassRuns(fsr_settings.enable, true, int(image_size.width), int(image_size.height),
                                   int(frame->width), int(frame->height));
+#ifndef ISS_ANDROID_BIONIC
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                  fsr_settings, frame->is_hdr);
+#endif
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
@@ -614,6 +722,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     // Request a free presentation frame.
     Frame* frame = GetRenderFrame();
+#ifdef ISS_ANDROID_BIONIC
+    frame->capture_index = -1;
+    frame->capture_serial = 0;
+#endif
 
     auto& scheduler = present_thread ? present_scheduler : draw_scheduler;
     scheduler.EndRendering();
@@ -698,6 +810,9 @@ void Presenter::PresentLoadingFrame() {
     const vk::Image image = swapchain.Image();
     const vk::Extent2D extent = swapchain.GetExtent();
     const auto cmdbuf = present_scheduler.CommandBuffer();
+    const auto acquire_queues = swapchain.AcquireQueues();
+    const auto release_queues = swapchain.ReleaseQueues();
+    const auto present_layout = swapchain.PresentLayout();
     const vk::ImageSubresourceRange range{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
         .levelCount = 1,
@@ -712,8 +827,12 @@ void Presenter::PresentLoadingFrame() {
                                    .dstAccessMask = dst,
                                    .oldLayout = from,
                                    .newLayout = to,
-                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .srcQueueFamilyIndex =
+                                       from == vk::ImageLayout::eUndefined ? acquire_queues.first
+                                       : to == present_layout ? release_queues.first : VK_QUEUE_FAMILY_IGNORED,
+                                   .dstQueueFamilyIndex =
+                                       from == vk::ImageLayout::eUndefined ? acquire_queues.second
+                                       : to == present_layout ? release_queues.second : VK_QUEUE_FAMILY_IGNORED,
                                    .image = image,
                                    .subresourceRange = range,
                                });
@@ -726,10 +845,10 @@ void Presenter::PresentLoadingFrame() {
     barrier(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eColorAttachmentOptimal,
             vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eColorAttachmentWrite);
     TlgOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
-    barrier(vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::ePresentSrcKHR,
+    barrier(vk::ImageLayout::eColorAttachmentOptimal, present_layout,
             vk::AccessFlagBits::eColorAttachmentWrite, {});
     SubmitInfo info{};
-    info.AddWait(swapchain.GetImageAcquiredSemaphore());
+    AddImageAcquiredWait(info, swapchain.GetImageAcquiredSemaphore());
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     present_scheduler.Flush(info);
     {
@@ -758,12 +877,23 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         return;
     }
 
+#ifdef __ANDROID__
+    PollLsfgState();
+#endif
     // Recreate the swapchain if the window was resized.
     swapchain.UpdateVsync();
     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
     }
 
+#ifdef __ANDROID__
+    if (lsfg && is_game_frame && !is_reusing_frame && frame->width && frame->height) {
+        if (PresentWithLsfg(frame)) {
+            free_frame(); DebugState.IncFlipFrameNum(); return;
+        }
+        if (!lsfg) ApplyLsfgOutputMode();
+    }
+#endif
     if (!swapchain.AcquireNextImage()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
         if (!swapchain.AcquireNextImage()) {
@@ -783,6 +913,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
     // tlg: the game frame is blitted (letterboxed) straight into the swapchain image.
     const vk::Image swapchain_image = swapchain.Image();
+    const auto acquire_queues = swapchain.AcquireQueues();
+    const auto release_queues = swapchain.ReleaseQueues();
     auto& scheduler = present_scheduler;
     const auto cmdbuf = scheduler.CommandBuffer();
 
@@ -808,8 +940,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                 .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
                 .oldLayout = vk::ImageLayout::eUndefined,
                 .newLayout = vk::ImageLayout::eTransferDstOptimal,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .srcQueueFamilyIndex = acquire_queues.first,
+                .dstQueueFamilyIndex = acquire_queues.second,
                 .image = swapchain_image,
                 .subresourceRange = color_range,
             },
@@ -836,6 +968,15 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                                {}, {}, pre_barriers);
+#ifdef ISS_ANDROID_BIONIC
+        (void)full;
+        (void)one_to_one;
+        BlitPresentedFrame(cmdbuf, frame->image, swapchain_image, frame->width, frame->height,
+                           extent, color_range);
+#ifdef ISS_ANDROID_BIONIC
+        if (!is_reusing_frame) CaptureAhb(instance, scheduler, cmdbuf, swapchain, *frame);
+#endif
+#else
         if (!(full && SkipPresentClear())) {
             const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
             cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
@@ -851,6 +992,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                          MakeImageBlit(frame->width, frame->height, fit.extent.width,
                                        fit.extent.height, fit.offset.x, fit.offset.y),
                          one_to_one ? vk::Filter::eNearest : vk::Filter::eLinear);
+#endif
         // tlg: the settings menu / FPS counter over the frame, at display resolution.
         const bool overlay = TlgOverlay::Visible();
         const std::array post_barriers{
@@ -861,9 +1003,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                                          : vk::AccessFlagBits::eNone,
                 .oldLayout = vk::ImageLayout::eTransferDstOptimal,
                 .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
-                                     : vk::ImageLayout::ePresentSrcKHR,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                     : swapchain.PresentLayout(),
+                .srcQueueFamilyIndex = overlay ? VK_QUEUE_FAMILY_IGNORED : release_queues.first,
+                .dstQueueFamilyIndex = overlay ? VK_QUEUE_FAMILY_IGNORED : release_queues.second,
                 .image = swapchain_image,
                 .subresourceRange = color_range,
             },
@@ -887,9 +1029,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
                 .dstAccessMask = vk::AccessFlagBits::eNone,
                 .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .newLayout = vk::ImageLayout::ePresentSrcKHR,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .newLayout = swapchain.PresentLayout(),
+                .srcQueueFamilyIndex = release_queues.first,
+                .dstQueueFamilyIndex = release_queues.second,
                 .image = swapchain_image,
                 .subresourceRange = color_range,
             };
@@ -905,7 +1047,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // Flush vulkan commands.
 
     SubmitInfo info{};
-    info.AddWait(swapchain.GetImageAcquiredSemaphore());
+    AddImageAcquiredWait(info, swapchain.GetImageAcquiredSemaphore());
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     info.AddSignal(frame->present_done);
@@ -928,13 +1070,372 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     }
 }
 
+#ifdef __ANDROID__
+void Presenter::PollLsfgState() {
+    IssLsfgState::State next;
+    if (!lsfg_watch.Poll(next)) {
+        WriteLsfgStats();
+        return; // 无变化
+    }
+    if (next == lsfg_requested && (lsfg || !next.On())) {
+        WriteLsfgStats();
+        return; // 状态没变（或引擎该在而不在的请求已应用过）
+    }
+    ApplyLsfgState(next);
+}
+
+void Presenter::WriteLsfgStats() {
+    const char* state_path = IssLsfgState::FilePath();
+    if (!state_path || !*state_path) return; // env 未设（env-only 运行）：无遥测
+    const auto now = std::chrono::steady_clock::now();
+    const bool active = lsfg != nullptr;
+    if (active) {
+        if (now - lsfg_stats_ts < std::chrono::seconds(1)) return;
+        lsfg_stats_ts = now;
+        double src = 0, pres = 0;
+        if (!lsfg->Rates(&src, &pres)) return; // 首窗未满：下个周期再写
+        std::string path = state_path;
+        path = path.substr(0, path.rfind('/') + 1) + "framegen.stats"; // 与 app 侧 FrameGenSettings.STATS_FILE_NAME 一致
+        std::string tmp = path + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "w");
+        if (!f) return;
+        std::fprintf(f, "source_fps=%.1f\npresented_fps=%.1f\nmultiplier=%u\n",
+                     src, pres, lsfg->Multiplier());
+        std::fclose(f);
+        std::rename(tmp.c_str(), path.c_str());
+        lsfg_stats_active = true;
+        lsfg_stats_cleared = false; // 引擎激活：下次关闭需再清一次
+    } else if (!lsfg_stats_cleared) {
+        // 关闭/引擎失败/从未激活：清零一次，HUD 回单一帧率（spec 语义）。不依赖本会话
+        // 是否曾激活——上一会话残留的 framegen.stats（倍率≥2）也必须在此被清掉，
+        // 否则 HUD 会把它当成实时插帧遥测显示「LSFG Nx」。
+        std::string path = state_path;
+        path = path.substr(0, path.rfind('/') + 1) + "framegen.stats";
+        std::string tmp = path + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "w");
+        if (!f) return;
+        std::fprintf(f, "source_fps=0\npresented_fps=0\nmultiplier=0\n");
+        std::fclose(f);
+        std::rename(tmp.c_str(), path.c_str());
+        lsfg_stats_active = false;
+        lsfg_stats_cleared = true; // 本会话只清一次：之后每帧只有布尔判断，无 I/O
+    }
+}
+
+void Presenter::ApplyLsfgState(const IssLsfgState::State& next) {
+    lsfg_requested = next;
+    // 帧边界：本函数跑在 present 线程两帧之间，没有循环持有的缓冲。引擎的 flow
+    // scale/模型/生成帧数在启动时固定——任何“开”态变化都是重建 Lsfg：旧的等最后
+    // 一批完成并析构，新的在下一个真实帧建上下文（头几帧只填时域历史）。
+    lsfg.reset();
+    if (next.On()) {
+        lsfg = Lsfg::Create(instance, next);
+    }
+    // Frame generation controls buffer count; FIFO follows the user VSync setting.
+    ApplyLsfgOutputMode();
+    if (lsfg) {
+        LOG_INFO(Render_Vulkan, "LSFG: now x{}, flow {:.2f}, performance {}, fp16 {}",
+                 next.multiplier, next.flow, next.performance ? 1 : 0, next.fp16 ? 1 : 0);
+    } else {
+        LOG_INFO(Render_Vulkan, "LSFG: off");
+    }
+}
+
+void Presenter::ApplyLsfgOutputMode() {
+    swapchain.SetFrameGeneration(lsfg ? lsfg->Multiplier() : 0);
+    ApplyFramesCap();
+}
+
+void Presenter::ApplyFramesCap() {
+    frames_cap.store(lsfg ? lsfg->FramesCap() : 0, std::memory_order_relaxed);
+    free_cv.notify_all();
+}
+
+bool Presenter::PresentWithLsfg(Frame* frame) {
+    // Keep the present_done fence SIGNALED until we have actually acquired
+    // a buffer for the real frame. If Bloodframe fails, or the compositor
+    // offers no buffer, GetRenderFrame must not wait forever on an unsignaled
+    // fence that was never submitted.
+    using Clock = std::chrono::steady_clock;
+    // iss：Flush 在本线程同步提交（vkQueueSubmit 返回后才返回），无需 BB 的
+    // WaitSubmitted(tick) 守卫（其 recording 线程异步提交才有此需求；iss 的无参
+    // WaitSubmitted 是 GPU 完成等待，会无谓卡流水线——见 vk_presenter 旧注释）。
+    const int generated =
+        lsfg->ProcessFrame(present_scheduler, frame->image, frame->width, frame->height,
+                           frame->ready_semaphore, frame->ready_tick);
+    if (generated < 0) {
+        lsfg.reset(); // 本次运行内关闭（日志有原因）：本帧走常规路径
+        return false;
+    }
+    // 每帧一次性全部入队，各写各的缓冲：生成帧按序，然后真实帧。只有交付给 app
+    // 的节奏被拉开。
+    const u32 buffer_set = swapchain.Generation();
+    const auto base = Clock::now(); // 突发交付的节拍起点
+    u32 handed = 0;
+    for (int i = 0; i < generated; ++i) {
+        const Lsfg::Output& output = lsfg->GetOutput(i);
+        // 生成帧来自外部（EXTERNAL）队列族、GENERAL 布局：blit 进交换链缓冲时按
+        // 外部来源取所有权，并等待该帧的 sync file（经 AddWait 的时间线信号量）。
+        if (!swapchain.AcquireNextImage()) {
+            break; // 没有缓冲：本循环其余生成帧不显示
+        }
+        const vk::Image dst = swapchain.Image();
+        const vk::Extent2D extent = swapchain.GetExtent();
+        auto& scheduler = present_scheduler;
+        const auto cmdbuf = scheduler.CommandBuffer();
+        const vk::ImageSubresourceRange color_range{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = VK_REMAINING_ARRAY_LAYERS,
+        };
+        const auto [acquire_src, acquire_dst] = swapchain.AcquireQueues();
+        // 引擎输出图的所有权在 VK_QUEUE_FAMILY_EXTERNAL（引擎侧交接，见 iss_lsfg.cpp）；
+        // FOREIGN 是 app↔game 的 AHB 交接语义，别混用。
+        const std::array pre_barriers{
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = swapchain.PresentLayout(),
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = acquire_src,
+                .dstQueueFamilyIndex = acquire_dst,
+                .image = dst,
+                .subresourceRange = color_range,
+            },
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+                .dstQueueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
+                .image = output.image,
+                .subresourceRange = color_range,
+            },
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eTransfer,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
+        cmdbuf.blitImage(output.image, vk::ImageLayout::eTransferSrcOptimal, dst,
+                         vk::ImageLayout::eTransferDstOptimal,
+                         MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height),
+                         vk::Filter::eLinear);
+        const auto [release_src, release_dst] = swapchain.ReleaseQueues();
+        const vk::ImageMemoryBarrier to_present{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eNone,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = swapchain.PresentLayout(),
+            .srcQueueFamilyIndex = release_src,
+            .dstQueueFamilyIndex = release_dst,
+            .image = dst,
+            .subresourceRange = color_range,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eBottomOfPipe,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
+        // Return the generated image to Bloodframe in GENERAL layout.
+        // It was transitioned from GENERAL -> TRANSFER_SRC in pre_barriers.
+        // Releasing it with oldLayout=GENERAL was INVALID and could cause
+        // Adreno rendering corruption or a VK_ERROR_DEVICE_LOST.
+        const vk::ImageMemoryBarrier output_release{
+            .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+            .dstAccessMask = vk::AccessFlagBits::eNone,
+            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+            .image = output.image,
+            .subresourceRange = color_range,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eBottomOfPipe,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, output_release);
+        // 交付节奏：第一个生成帧立即上，后续生成帧按 spacing 依次拉开（真实帧最后）。
+        // 放在 present 之前而非循环末尾——睡在交付前只影响展示节拍；堆在末尾会
+        // 在 frames_cap 下白白压低源帧率。
+        if (lsfg->Paced() && i > 0) {
+            const double spacing_ms =
+                std::clamp(lsfg->FrameIntervalMs() / double(generated + 1), 2.0, 60.0);
+            std::this_thread::sleep_until(base + std::chrono::microseconds(
+                                                        s64(spacing_ms * 1000.0 * u64(i))));
+        }
+        SubmitInfo info{};
+        // app 的 release fence（导入为本缓冲的 acquire 信号量）：合成器可能仍在读
+        // 该缓冲——不等待就是覆写竞态。null（首用无 fence）被 AddWait 丢弃。
+        AddImageAcquiredWait(info, swapchain.GetImageAcquiredSemaphore());
+        if (output.wait) {
+            info.AddWait(output.wait);
+        }
+        info.AddSignal(swapchain.GetPresentReadySemaphore());
+        if (output.done) {
+            info.AddSignal(output.done);
+        }
+        scheduler.Flush(info);
+        lsfg->OutputSubmitted(u32(i), scheduler.CurrentTick() - 1);
+        {
+            std::scoped_lock submit_lock{Scheduler::submit_mutex};
+            swapchain.Present(); // 交给 app（该缓冲被扣住直到 RELEASE）
+        }
+        ++handed;
+    }
+    // 真实帧：走常规 blit 路径进它已 acquire 的缓冲（Present() 主体的剩余部分在此
+    // 不可复用——它已过 acquire 点，因此这里把真实帧也按同一路径交付）。
+    if (!swapchain.AcquireNextImage()) {
+        // The real frame was copied to the input AHB by ProcessFrame.
+        // Wait for that copy before returning this frame to the free pool,
+        // since there will be no present_done fence submission this cycle.
+        present_scheduler.Wait(present_scheduler.CurrentTick() - 1);
+        std::printf("Bloodframe: no output buffer for real frame; source copy drained\n");
+        return true;
+    }
+    {
+        const vk::Image dst = swapchain.Image();
+        const vk::Extent2D extent = swapchain.GetExtent();
+        auto& scheduler = present_scheduler;
+        const auto cmdbuf = scheduler.CommandBuffer();
+        const vk::ImageSubresourceRange color_range{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = VK_REMAINING_ARRAY_LAYERS,
+        };
+        const auto [acquire_src, acquire_dst] = swapchain.AcquireQueues();
+        const std::array pre_barriers{
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = swapchain.PresentLayout(),
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = acquire_src,
+                .dstQueueFamilyIndex = acquire_dst,
+                .image = dst,
+                .subresourceRange = color_range,
+            },
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = frame->image,
+                .subresourceRange = color_range,
+            },
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eTransfer,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
+        BlitPresentedFrame(cmdbuf, frame->image, dst, frame->width, frame->height,
+                           extent, color_range);
+#ifdef ISS_ANDROID_BIONIC
+        CaptureAhb(instance, scheduler, cmdbuf, swapchain, *frame);
+#endif
+        // 游戏内设置菜单叠加层与直通路径一致（显示分辨率）。
+        const bool overlay = TlgOverlay::Visible();
+        const std::array post_barriers{
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
+                                               vk::AccessFlagBits::eColorAttachmentWrite
+                                         : vk::AccessFlagBits::eNone,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
+                                     : swapchain.PresentLayout(),
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dst,
+                .subresourceRange = color_range,
+            },
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = frame->image,
+                .subresourceRange = color_range,
+            },
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eAllCommands,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
+        if (overlay) {
+            TlgOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
+            const auto [release_src, release_dst] = swapchain.ReleaseQueues();
+            const vk::ImageMemoryBarrier to_present{
+                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                .dstAccessMask = vk::AccessFlagBits::eNone,
+                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .newLayout = swapchain.PresentLayout(),
+                .srcQueueFamilyIndex = release_src,
+                .dstQueueFamilyIndex = release_dst,
+                .image = dst,
+                .subresourceRange = color_range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                                   vk::PipelineStageFlagBits::eBottomOfPipe,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
+        } else {
+            const auto [release_src, release_dst] = swapchain.ReleaseQueues();
+            if (release_src != release_dst) {
+                const vk::ImageMemoryBarrier hand_over{
+                    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                    .dstAccessMask = vk::AccessFlagBits::eNone,
+                    .oldLayout = swapchain.PresentLayout(),
+                    .newLayout = swapchain.PresentLayout(),
+                    .srcQueueFamilyIndex = release_src,
+                    .dstQueueFamilyIndex = release_dst,
+                    .image = dst,
+                    .subresourceRange = color_range,
+                };
+                cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                       vk::PipelineStageFlagBits::eAllCommands,
+                                       vk::DependencyFlagBits::eByRegion, {}, {}, hand_over);
+            }
+        }
+        SubmitInfo info{};
+        AddImageAcquiredWait(info, swapchain.GetImageAcquiredSemaphore());
+        info.AddWait(frame->ready_semaphore, frame->ready_tick);
+        info.AddSignal(swapchain.GetPresentReadySemaphore());
+        // Only reset the fence once its signaling submission is guaranteed
+        // to happen. The prior frame is already completed before reuse.
+        const auto reset_result = instance.GetDevice().resetFences(frame->present_done);
+        ASSERT_MSG(reset_result == vk::Result::eSuccess,
+                   "Unexpected reset of LSFG present fence: {}", vk::to_string(reset_result));
+        info.AddSignal(frame->present_done);
+        scheduler.Flush(info);
+        // Preserve Daedalus Bionic sync-fd submission semantics; no CPU-side
+        // completion wait here (unlike upstream's older path).
+        swapchain.Present();
+        ++handed;
+    }
+    if (swapchain.Generation() != buffer_set) {
+        return true; // 中途缓冲换代：本循环已交付的帧随旧代作废
+    }
+    return true;
+}
+#endif
+
 Frame* Presenter::GetRenderFrame() {
+    const IssBionicPerf::Scope slot_timer{IssBionicPerf::Stage::FrameSlot};
     // Wait for free presentation frames
     Frame* frame;
     {
         const auto wait_start = std::chrono::steady_clock::now();
         std::unique_lock lock{free_mutex};
-        free_cv.wait(lock, [this] { return !free_queue.empty(); });
+        free_cv.wait(lock, [this] {
+#ifdef __ANDROID__
+            const u32 cap = frames_cap.load(std::memory_order_relaxed);
+            return !free_queue.empty() && (!cap || present_frames.size() - free_queue.size() < cap);
+#else
+            return !free_queue.empty();
+#endif
+        });
         // tlg: every frame without a free slot is a frame the swapchain still holds: the frame
         // stats report the wait (TLG_FRAME_STATS).
         g_tlg_free_frame_wait_ns.fetch_add(

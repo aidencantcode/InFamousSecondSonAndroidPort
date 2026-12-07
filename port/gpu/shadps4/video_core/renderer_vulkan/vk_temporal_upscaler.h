@@ -23,6 +23,10 @@
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_fsr4.h"
+#ifdef ISS_ANDROID_BIONIC
+#include "video_core/renderer_vulkan/iss_scene_jitter.h"
+#include "video_core/renderer_vulkan/iss_temporal_capture.h"
+#endif
 #include "video_core/texture_cache/image.h"
 
 struct FfxVkPortableUpscaleContext;
@@ -65,6 +69,11 @@ public:
     void OnDispatch(u64 cs_hash);
 
     /// Start of a frame in the command stream (display pass).
+    // Bloodborne Android: complete a scaled scene before the display copy if no UI draw was identified.
+    // No dispatch occurs until camera, depth and scene color were validated.
+    void OnDisplayPassStart();
+    // Explicit CUSA00004 PM4 marker after the game's AA and colour composite.
+    void OnIssAaOutputMarker(u64 gpu_addr, u32 width, u32 height, u64 aa_input_addr);
     bool OnFrameStart();
     bool RasterScaling() const;
     /// tlg: LOD bias for scene materials, log2(render / output) while a reduced scene is
@@ -83,6 +92,10 @@ public:
     [[nodiscard]] std::array<float, 2> Jitter() const noexcept {
         return done_this_frame ? std::array<float, 2>{} : jitter;
     }
+#ifdef ISS_ANDROID_BIONIC
+    void ObserveIssSceneDepth(VideoCore::ImageId depth);
+    std::array<float, 2> IssGeometryJitter(VideoCore::ImageId depth) const;
+#endif
 
     // Scaled presets.
 
@@ -120,6 +133,10 @@ public:
         vk::Image image;
         vk::Format format;
         u32 width, height;
+#ifdef ISS_ANDROID_BIONIC
+        int capture_index = -1;
+        u64 capture_serial = 0;
+#endif
     };
     bool DisplayOverride(VAddr address, Display& display);
 
@@ -144,6 +161,12 @@ private:
     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth);
     void EnsureUiResources(u32 width, u32 height, vk::Format color, vk::Format depth);
     void PrepareUiDepth(VideoCore::ImageId depth);
+#ifdef ISS_ANDROID_BIONIC
+    // Preserve real G-buffer scene depth at the first HDR lighting pass.
+    // The game later clears/reuses the depth attachment for on-screen UI;
+    // reading it at RunScaled() otherwise supplies HUD shapes to FSR3.
+    void SnapshotIssSceneDepth(VideoCore::ImageId depth);
+#endif
     /// Render size below the scaled-preset output size (the resolution patch is on).
     [[nodiscard]] bool Scaled() const;
     /// A target of the patched render size: the game allocates it with aligned dimensions
@@ -214,15 +237,64 @@ private:
     u32 target_width = 1920, target_height = 1080; ///< output size of scaled presets
     u64 ui_trigger_vs = 0x34e8a281;
     VideoCore::ImageId ldr_target{};
+#ifdef ISS_ANDROID_BIONIC
+    VideoCore::ImageId iss_aa_prefilter{}; // exact current-frame AA source; compatible LDR may feed FSR
+    struct {u64 address{}; u32 format{}, width{}, height{};} iss_aa_capture;
+    bool iss_fsr_used_original_aa{};
+    IssSceneJitter iss_scene_jitter;
+    IssTemporalCapture iss_temporal_capture;
+    IssTemporalCapture::Sample iss_capture_sample;
+#endif
     VideoCore::ImageId ui_color{}, ui_depth{};
     bool ui_phase = false;         ///< from the upscale to the next display pass
     bool display_redirect = false; ///< the display pass of an upscaled frame
     bool ui_read_barrier = false;
     VideoCore::UniqueImage ui_image;
     VideoCore::UniqueImage ui_depth_image;
+#ifdef ISS_ANDROID_BIONIC
+    VideoCore::UniqueImage iss_scene_depth_image;
+    vk::UniqueImageView iss_scene_depth_view;
+    vk::Format iss_scene_depth_format = vk::Format::eUndefined;
+    u32 iss_scene_depth_width = 0, iss_scene_depth_height = 0;
+    bool iss_scene_depth_snapshot_valid = false;
+#endif
     vk::UniqueImageView ui_view;
     vk::UniqueImageView ui_depth_view;
     bool depth_blit = false;
+#ifdef ISS_ANDROID_BIONIC
+    // Per-180-frame lightweight diagnostics for the title-specific FSR camera/scene path.
+    // Counts only: no Vulkan readback, per-draw logging or additional allocations.
+    struct AndroidFsrProbe {
+        u32 frames = 0;
+        u32 scene_colors = 0;
+        u32 ldr_targets = 0;
+        u32 ui_draws = 0;
+        u32 native_viewport_draws = 0;
+        u32 rgba_ui_candidates = 0;
+        u32 camera_ready_draws = 0;
+        u32 ldr_match_draws = 0;
+        u32 dispatched = 0;
+        u32 ui_only_copies = 0;
+        u32 ui_draws_after_fsr = 0;
+        u32 redirected_color = 0;
+        u32 redirected_samples = 0;
+        u32 native_camera_dispatches = 0;
+        u32 fallback_motion_dispatches = 0;
+        u32 rcas_dispatches = 0;
+        u32 extra_sharpen_dispatches = 0;
+        u32 source_width = 0, source_height = 0;
+        u32 depth_width = 0, depth_height = 0;
+        u32 source_format = 0, depth_format = 0;
+    } android_fsr_probe{};
+    struct AndroidUiSample {
+        u64 vertex_hash = 0;
+        u32 width = 0, height = 0, format = 0;
+        bool same_ldr_target = false;
+    };
+    std::array<AndroidUiSample, 12> android_ui_samples{};
+    u32 android_ui_sample_count = 0;
+    bool android_ui_samples_printed = false;
+#endif
     bool scaled_session = false;
     u32 ui_width = 0, ui_height = 0;
     u32 render_width = 0, render_height = 0;
@@ -238,6 +310,10 @@ private:
                          vk::ComponentMapping mapping);
     std::vector<MirrorView> ui_views;
     struct DisplayImage {
+#ifdef ISS_ANDROID_BIONIC
+        IssTemporalCapture::Sample capture_sample;
+        u64 captured_serial = 0;
+#endif
         VideoCore::UniqueImage image;
         std::vector<MirrorView> views;
         vk::Format format{};
@@ -264,6 +340,12 @@ private:
     vk::UniqueDescriptorSetLayout reactive_desc_layout;
     vk::UniquePipelineLayout reactive_pipeline_layout;
     vk::UniquePipeline reactive_pipeline;
+#ifdef ISS_ANDROID_BIONIC
+    // Separate FSR3 input-detail reactivity; never alter the HDR transparency mask pipeline.
+    vk::UniqueDescriptorSetLayout iss_detail_reactive_desc_layout;
+    vk::UniquePipelineLayout iss_detail_reactive_pipeline_layout;
+    vk::UniquePipeline iss_detail_reactive_pipeline;
+#endif
     vk::UniqueDescriptorSetLayout merge_desc_layout;
     vk::UniquePipelineLayout merge_pipeline_layout;
     vk::UniquePipeline merge_pipeline;
@@ -286,3 +368,4 @@ private:
 };
 
 } // namespace Vulkan
+

@@ -29,6 +29,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/backend/spirv/fragment_contraction.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/recompiler_toggles.h"
@@ -39,6 +40,8 @@
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_depth_stencil_state.h"
+#include "video_core/renderer_vulkan/vk_frame_capture.h"
+#include "iss_bionic_perf.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -655,6 +658,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .dref_broadcast = LightingTest::Current().dref,
         .block1d_as_2d = AmdGpu::Block1DAs2D(),
         .bc_tiny_decode = AmdGpu::BcTinyDecode(),
+        .fragment_contraction_policy = Shader::Backend::SPIRV::FragmentContractionEnabled(),
     };
     // tlg: the recompiler switches (ISS_ names arrive as TLG_), one line each on stdout (the run
     // log keeps it; LOG_INFO is filtered out there), for A/B reports.
@@ -670,6 +674,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 profile.subgroup_size, instance.SubgroupSize(), instance.MinSubgroupSize(),
                 instance.MaxSubgroupSize(), static_cast<u32>(instance.RequiredSubgroupSizeStages()),
                 profile.needs_lds_barriers ? "on" : "off");
+    std::printf("GPU: fragment contraction %s (no depth export, at most one color target)\n",
+                profile.fragment_contraction_policy ? "on" : "off");
 
     // tlg: BP08, start from the driver blob saved by an earlier session (same GPU and driver).
     std::vector<u8> driver_blob;
@@ -693,8 +699,25 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     // tlg: the compiler threads always exist; the in-game menu switches async compilation live
     // (TlgSettings::async_shaders, TLG_ASYNC_SHADERS at start).
     {
-        const auto count = std::clamp(TlgThreads::Available() / 2, 1u, 6u);
-        const auto capture_count = std::min(2u, std::max(1u, TlgThreads::Available() / 4));
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+        constexpr bool native_bionic = true;
+#else
+        constexpr bool native_bionic = false;
+#endif
+        // GoW3 Bionic's mobile CPU budget: leave more execution time for FEX and
+        // command recording during shader misses, while retaining async compilation.
+        auto count = native_bionic ? 2u : std::clamp(TlgThreads::Available() / 2, 1u, 6u);
+        const auto capture_count = native_bionic ? 1u :
+            std::min(2u, std::max(1u, TlgThreads::Available() / 4));
+        if (const char* requested = std::getenv("TLG_GPU_COMPILER_WORKERS")) {
+            char* end = nullptr;
+            const auto parsed = std::strtoul(requested, &end, 10);
+            if (end && *end == '\0' && parsed >= 1 && parsed <= 6) {
+                count = static_cast<unsigned>(parsed);
+            }
+        }
+        std::printf("GPU: shader workers: %u compile, %u capture (native Bionic=%d)\n",
+                    count, capture_count, int(native_bionic));
         for (unsigned i = 0; i < count; ++i) {
             auto [result, worker_cache] = instance.GetDevice().createPipelineCacheUnique({});
             ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create compiler pipeline cache");
@@ -711,7 +734,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         };
         capture_compiler = std::make_unique<AsyncCompiler>(capture_count, 8, [](unsigned index) {
             Common::SetCurrentThreadName(("tlg:ShaderCapture" + std::to_string(index)).c_str());
-            Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
+            Common::SetCurrentThreadPriority(native_bionic ? Common::ThreadPriority::Low
+                                                         : Common::ThreadPriority::High);
         }, trace_hooks(TlgPerf::Label("shader_capture")));
         compiler = std::make_unique<AsyncCompiler>(count, 64, [](unsigned index) {
             Common::SetCurrentThreadName(("tlg:ShaderCompile" + std::to_string(index)).c_str());
@@ -1279,6 +1303,94 @@ void PipelineCache::UseDefaultPipelineWait() {
     }
 }
 
+namespace {
+// Match the working TryPreparedPipeline validation policy, not PM4 registers
+// alone. This is opt-in until scene-by-scene A/B and Android driver testing.
+bool FastGraphicsKeyEnabled() {
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+    static const bool enabled = [] {
+        const char* env = std::getenv("ISS_FAST_DRAW_KEY");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+} // namespace
+
+const GraphicsPipeline* PipelineCache::TryFastGraphicsPipeline(
+    const DrawIndirectParams params, const PreparedDraw* prepared) {
+    if (!FastGraphicsKeyEnabled() || prepared || params.is_indirect ||
+        EmulatorSettings.IsShaderCollect() || FrameCapture::Active() || !fast_graphics.valid ||
+        fast_graphics.tick != scheduler.CurrentTick() ||
+        fast_graphics.frame != TlgStats::gpu_frames.load(std::memory_order_relaxed) ||
+        fast_graphics.checksum != liverpool->gfx_reg_checksum) {
+        return nullptr;
+    }
+    // The existing precompiler/prepared-draw path checks all shader-program
+    // identities AND live flattened guest user data before trusting a cached
+    // pipeline. Repeat that validation here: shader constants, fetch descriptors
+    // and buffer sizes can change without a new PM4 shader program address.
+    const auto& regs = liverpool->regs;
+    for (const auto& remembered : fast_graphics.stages) {
+        if (!remembered.info) continue;
+        const auto* pgm = regs.ProgramForStage(static_cast<u32>(remembered.hw_stage));
+        if (!pgm || !pgm->Address<u32*>()) return nullptr;
+        const auto found = AmdGpu::TryGetParams(*pgm);
+        if (!found || found->hash != remembered.program_hash) return nullptr;
+        auto& info = *const_cast<Shader::Info*>(remembered.info);
+        info.pgm_base = found->Base();
+        info.user_data = found->user_data;
+        info.RefreshFlatBuf();
+        if (info.pgm_base != remembered.program_base ||
+            info.flattened_ud_buf.size() != remembered.flat.size() ||
+            std::memcmp(info.flattened_ud_buf.data(), remembered.flat.data(),
+                        remembered.flat.size() * sizeof(u32)) != 0) {
+            return nullptr;
+        }
+    }
+    TlgRegion::NotePipeline('g', fast_graphics.key_hash, true);
+    if (IssBionicPerf::Enabled()) {
+        IssBionicPerf::fast_draw_key_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    return fast_graphics.pipeline;
+}
+
+const GraphicsPipeline* PipelineCache::RememberFastGraphicsPipeline(
+    const GraphicsPipeline* pipeline, const DrawIndirectParams params,
+    const PreparedDraw* prepared) {
+    fast_graphics.valid = false;
+    if (!FastGraphicsKeyEnabled() || prepared || params.is_indirect || !pipeline ||
+        EmulatorSettings.IsShaderCollect() || FrameCapture::Active()) {
+        return pipeline;
+    }
+    FastGraphicsState next{};
+    next.pipeline = pipeline;
+    next.tick = scheduler.CurrentTick();
+    next.frame = TlgStats::gpu_frames.load(std::memory_order_relaxed);
+    next.checksum = liverpool->gfx_reg_checksum;
+    next.key_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
+    const auto& regs = liverpool->regs;
+    for (u32 i = 0; i < MaxShaderStages; ++i) {
+        const auto* info = sel.infos[i];
+        if (!info) continue;
+        const auto* pgm = regs.ProgramForStage(static_cast<u32>(info->hw_stage));
+        if (!pgm || !pgm->Address<u32*>()) return pipeline;
+        const auto found = AmdGpu::TryGetParams(*pgm);
+        if (!found) return pipeline;
+        auto& stage = next.stages[i];
+        stage.info = info;
+        stage.hw_stage = info->hw_stage;
+        stage.program_hash = found->hash;
+        stage.program_base = found->Base();
+        stage.flat.assign(info->flattened_ud_buf.begin(), info->flattened_ud_buf.end());
+    }
+    next.valid = true;
+    fast_graphics = std::move(next);
+    return pipeline;
+}
+
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared) {
     SeedWorkerCaches();
@@ -1298,6 +1410,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             TlgRegion::NotePipeline('g', std::hash<GraphicsPipelineKey>{}(prepared->key), true);
             return pipeline;
         }
+    }
+    // The Bionic build uses no speculative draw-preparation workers by default.
+    // Fast Draw checks the exact shader data before bypassing pipeline selection.
+    if (const auto* ready = TryFastGraphicsPipeline(params, prepared)) {
+        return ready;
     }
     sel.draw_indirect_params = params;
     if (!RefreshGraphicsKey(sel)) {
@@ -1329,7 +1446,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         !deferred_bind) {
         const auto found = graphics_pipelines.find(sel.graphics_key);
         if (found != graphics_pipelines.end()) {
-            return found->second.get();
+            return RememberFastGraphicsPipeline(found->second.get(), params, prepared);
         }
         if (sel.sync_compile) {
             // tlg: BP07: this draw does not go without. Wait for the worker building the
@@ -1343,7 +1460,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 PublishGraphics();
                 const auto ready = graphics_pipelines.find(sel.graphics_key);
                 if (ready != graphics_pipelines.end()) {
-                    return ready->second.get();
+                    return RememberFastGraphicsPipeline(ready->second.get(), params, prepared);
                 }
             }
             goto compile_now;
@@ -1397,7 +1514,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                         PublishGraphics();
                         if (const auto done = graphics_pipelines.find(sel.graphics_key);
                             done != graphics_pipelines.end()) {
-                            return done->second.get();
+                            return RememberFastGraphicsPipeline(done->second.get(), params, prepared);
                         }
                     }
                 }
@@ -1443,7 +1560,7 @@ compile_now:
         }
         sel.fetch_shader.reset();
     }
-    return it->second.get();
+    return RememberFastGraphicsPipeline(it->second.get(), params, prepared);
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
@@ -1528,10 +1645,18 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     // Only potentially animated G-buffer draws may use the extra motion attachment. The
     // ordinary stage variant is needed first to inspect the vertex shader's resources.
     bool motion_possible = false;
+#ifdef ISS_ANDROID_BIONIC
+    u32 motion_bound_mask = 0;
+#endif
     {
         u32 bound = 0;
         for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
             bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
+#ifdef ISS_ANDROID_BIONIC
+            if (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) {
+                motion_bound_mask |= 1u << cb;
+            }
+#endif
         }
         motion_possible = Shader::MotionVectors::positions_address != 0 && bound >= 5 &&
                           !regs.color_buffers[Shader::MotionVectors::Output] &&
@@ -1563,6 +1688,13 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     if (!RefreshGraphicsStages(sel)) {
         return false;
     }
+#ifdef ISS_ANDROID_BIONIC
+    // Inspect the ordinary fragment variant BEFORE adding our motion export.
+    // Stale bound MRTs do not make a depth/material auxiliary shader a G-buffer
+    // writer. Such a draw must not overwrite the visible surface's vectors.
+    motion_possible = motion_possible &&
+        Motion::GBufferMotionEligible(motion_bound_mask, key.mrt_mask);
+#endif
     if (motion_possible) {
         const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
         if (vs) {
@@ -1714,7 +1846,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             return false;
         }
         if (fetch_shader_) {
-            sel.fetch_shader = fetch_shader_;
+            sel.fetch_shader = std::move(fetch_shader_);
         }
         return true;
     };
@@ -2175,7 +2307,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                  reuse_hits.load(), reuse_misses.load(), reuse_mismatches.load());
     }
     const auto start_binding = binding;
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+    auto& spec = sel.specialization_scratch[static_cast<u32>(sw_stage)];
+    spec.Refresh(info, runtime_info, profile, binding);
+#else
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+#endif
 
     size_t perm_idx = program->modules.size();
     u64 perm_hash = HashCombine(params.hash, perm_idx);
@@ -2260,6 +2397,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
         for (auto& key : pipeline_keys) {
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {
                 auto& graphics_key = std::get<GraphicsPipelineKey>(key);
+                fast_graphics.valid = false;
                 graphics_pipelines.erase(graphics_key);
             } else if (std::holds_alternative<ComputePipelineKey>(key)) {
                 auto& compute_key = std::get<ComputePipelineKey>(key);

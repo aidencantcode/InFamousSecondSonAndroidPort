@@ -13,10 +13,9 @@
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 
+#include "common/spin_lock.h"
 #ifdef __unix__
 #include "common/adaptive_mutex.h"
-#else
-#include "common/spin_lock.h"
 #endif
 #include "common/debug.h"
 #include "common/types.h"
@@ -25,7 +24,7 @@
 
 namespace VideoCore {
 
-#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#if defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP) || defined(__ANDROID__)
 using LockType = Common::AdaptiveMutex;
 #else
 using LockType = Common::SpinLock;
@@ -46,6 +45,19 @@ public:
     }
     explicit RegionManager() = default;
 
+    // Experimental ISS: retain Relaxed publication, but trap guest reads of GPU-dirty pages.
+    // Off by default; requires explicit TLG_ISS_HYBRID_READ_PROTECT=1.
+    static bool HybridReadProtectionEnabled() {
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+        static const bool enabled = [] {
+            const char* value = std::getenv("TLG_ISS_HYBRID_READ_PROTECT");
+            return value && value[0] == '1';
+        }();
+        return enabled && EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Relaxed;
+#else
+        return false;
+#endif
+    }
     void SetCpuAddress(VAddr new_cpu_addr) {
         cpu_addr = new_cpu_addr;
     }
@@ -94,6 +106,15 @@ public:
         }
 
         RegionBits& bits = GetRegionBits<type>();
+        if constexpr (type == Type::GPU) {
+            // Rebinding an already dirty storage buffer does not require
+            // rebuilding protection masks for the entire tracking region.
+            if (HybridReadProtectionEnabled() &&
+                (enable ? bits.AllInRange(start_page, end_page)
+                        : !bits.AnyInRange(start_page, end_page))) {
+                return;
+            }
+        }
         if constexpr (type == Type::CPU && enable) {
             CountWriteFaults(start_page, end_page);
             NoteCpuBitsSet();
@@ -115,7 +136,8 @@ public:
             if constexpr (!enable) {
                 NoteGpuBitsCleared();
             }
-            if (EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise) {
+            if (EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise ||
+                HybridReadProtectionEnabled()) {
                 UpdateProtection<enable, true>();
             }
         }

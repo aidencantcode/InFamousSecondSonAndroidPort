@@ -37,7 +37,7 @@ public:
         if (fps < target_fps * SlowFactor) {
             ++slow_;
             fast_ = 0;
-        } else if (fps > target_fps * FastFactor) {
+        } else if (fps >= target_fps * FastFactor) {
             ++fast_;
             slow_ = 0;
         } else {
@@ -67,9 +67,16 @@ public:
     static constexpr double MinGameplayDraws = 300.0;
     static constexpr double SlowFactor = 0.93;      ///< under 93% of the target is slow
     static constexpr double VerySlowFactor = 0.75;  ///< under 75% climbs three levels at once
+#ifdef ISS_ANDROID_BIONIC
+    // Android caps presentation at the target: try restoring one level after sustained stability.
+    static constexpr double FastFactor = 0.98;
+    static constexpr int SlowSeconds = 2;
+    static constexpr int FastSeconds = 12;
+#else
     static constexpr double FastFactor = 1.30;      ///< over 130% of the target has room to spare
     static constexpr int SlowSeconds = 2;
     static constexpr int FastSeconds = 8;
+#endif
     static constexpr double RaiseCooldown = 3.0;
     static constexpr double LowerCooldown = 6.0;
     static constexpr double FlapSeconds = 10.0;

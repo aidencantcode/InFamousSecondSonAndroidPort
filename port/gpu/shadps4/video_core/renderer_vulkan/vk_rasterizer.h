@@ -87,6 +87,8 @@ public:
         }
     }
 
+    // Exact AA-completion marker from the inFAMOUS guest PM4 stream.
+    void IssAaOutputMarker(u64 gpu_addr, u32 width, u32 height, u64 aa_input_addr);
     void ScopeMarkerBegin(const std::string_view& str, bool from_guest = false);
     void ScopeMarkerEnd(bool from_guest = false);
     void ScopedMarkerInsert(const std::string_view& str, bool from_guest = false);
@@ -118,6 +120,12 @@ public:
         scheduler.WaitHostCopies();
     }
 
+    void WaitHostCopiesFor(VAddr address, u64 size) {
+        // Source notes from stage B must be visible before testing for an overlap.
+        DrainDrawPipe();
+        scheduler.WaitHostCopiesFor(address, size);
+    }
+
     /// tlg: GPU command thread: waits until the draw recording thread has recorded every
     /// draw handed to it (vk_draw_pipe.h); no-op on other threads.
     /// `line`/`function`: the caller, for the statistics of where stage A waits.
@@ -126,6 +134,9 @@ public:
     /// Runs `task(rasterizer, copy of data)` in order with the draws: on the draw recording
     /// thread while the draw pipeline is in use (PipelinedTasks), else here after a drain.
     using OrderedTask = void (*)(Rasterizer& rasterizer, const u8* data);
+#ifdef ISS_ANDROID_BIONIC
+    void SetIssSubmissionCamera(const TlgIssCameraSet& samples);
+#endif
     /// Returns true when the task was handed to the recording thread (not run yet).
     bool RunInOrder(OrderedTask task, const void* data, u32 size,
                     u64 toggle = TlgToggle::PipelinedTasks);
@@ -190,6 +201,7 @@ public:
     /// A guest write hit a protected page.
     /// tlg: nowait: the fault comes from a TLG_NOWAIT_WRITES instruction (page_manager.cpp).
     bool OnWriteFault(VAddr addr, bool assume_locks, bool nowait = false);
+    void PrepareConditionalRead(VAddr addr);
     /// tlg: lagged: the fault comes from a TLG_LAGGED_READS instruction (page_manager.cpp).
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false, bool lagged = false);
     void ProcessDownloadImages();
@@ -199,7 +211,7 @@ public:
     void UnmapMemory(VAddr addr, u64 size);
 
     u64 Flush();
-    void Finish();
+    void Finish(std::source_location caller = std::source_location::current());
     void OnSubmit();
 
     PipelineCache& GetPipelineCache() {

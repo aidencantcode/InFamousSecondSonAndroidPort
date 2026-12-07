@@ -124,6 +124,10 @@ struct PipelineSelection {
     bool compilation_pending = false;
     bool sync_compile = false; ///< tlg: BP07, shaders and pipeline of this draw compile now
     DrawIndirectParams draw_indirect_params{};
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+    // Selection-owned scratch, never shared with compiler/recording workers.
+    std::array<Shader::StageSpecialization, Shader::MaxStageTypes> specialization_scratch{};
+#endif
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
 };
 
@@ -277,6 +281,29 @@ private:
     u64 warmup_pipelines_loaded = 0;
     struct DriverCacheSaver;
     DriverCacheSaver* driver_saver = nullptr; ///< tlg: BP08
+    // Bionic Fast Draw: unlike desktop, the default has zero preparation workers.
+    // A successful graphics pipeline can be reused directly while the PM4 register
+    // checksum, frame, submission tick and every shader's flattened guest user data
+    // remain identical. No descriptors, textures, hazards or render state are skipped.
+    struct FastGraphicsStage {
+        const Shader::Info* info{};
+        Shader::HwStage hw_stage{};
+        u64 program_hash{}, program_base{};
+        std::vector<u32> flat{};
+    };
+    struct FastGraphicsState {
+        const GraphicsPipeline* pipeline{};
+        u64 checksum{}, tick{}, frame{};
+        std::size_t key_hash{};
+        bool valid = false;
+        std::array<FastGraphicsStage, MaxShaderStages> stages{};
+    } fast_graphics;
+    const GraphicsPipeline* TryFastGraphicsPipeline(const DrawIndirectParams params,
+                                                    const PreparedDraw* prepared);
+    const GraphicsPipeline* RememberFastGraphicsPipeline(const GraphicsPipeline* pipeline,
+                                                         const DrawIndirectParams params,
+                                                         const PreparedDraw* prepared);
+
     /// tlg: TLG_PARALLEL_WARMUP: WarmUp builds the cached pipelines on these threads.
     struct WarmupPool;
     WarmupPool* warmup_pool = nullptr;

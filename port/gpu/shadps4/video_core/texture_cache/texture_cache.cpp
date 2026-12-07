@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifdef ISS_ANDROID_BIONIC
+#include "iss_session.h"
+#endif
 #include <filesystem>
 #include <xxhash.h>
 #include "video_core/amdgpu/liverpool.h"
@@ -50,6 +53,7 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
                     "(TLG_GC_BATCH_DOWNLOAD)\n");
     }
 
+    if(gc_batch_downloads) std::printf("GPU: batched collector write-backs, staging target 64 MiB\n");
     u32 max_samplers = instance.GetMaxSamplerAllocationCount();
     trigger_gc_samplers = max_samplers * 3 / 4;
     pressure_gc_samplers = max_samplers * 7 / 8;
@@ -119,7 +123,17 @@ void TextureCache::WatchReadback(VAddr address, u64 size) {
 }
 
 void TextureCache::RetireReadbacks() {
-    pending_readbacks.Retire([this](u64 tick) { return scheduler.IsFree(tick); },
+    // One timeline refresh per retirement pass, rather than a driver query for each pending copy.
+    auto* timeline = scheduler.GetWorkSemaphore();
+    bool refreshed = false;
+    pending_readbacks.Retire([&](u64 tick) {
+        if (timeline->IsFree(tick)) return true;
+        if (!refreshed) {
+            timeline->Refresh();
+            refreshed = true;
+        }
+        return timeline->IsFree(tick);
+    },
         [this](auto& entry) {
             if (entry.valid) {
                 entry.payload.Invalidate();
@@ -175,7 +189,7 @@ bool TextureCache::ResolveReadbacks(VAddr address, u64 size, bool assume_locks,
             waited = !scheduler.IsFree(tick);
             const auto start = diag ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
-            scheduler.Wait(tick);
+            if (waited) scheduler.Wait(tick);
             if (diag) {
                 wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now() - start).count();
@@ -1055,7 +1069,37 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 // We have a larger image created and a separate one, representing a subres of it
                 // bound as render target. In this case we need to rebind render target.
                 if (cache_image.binding.is_target) {
-                    cache_image.binding.needs_rebind = 1u;
+                    // A live color target may be the only current copy of this slice.
+                    // Materialize the parent before retiring the target, even when
+                    // enumeration encountered the subresource before the parent.
+                    const bool preserve_color = cache_image.info.type == image_info.type &&
+                        (image_info.type == AmdGpu::ImageType::Color2D ||
+                         image_info.type == AmdGpu::ImageType::Color2DArray) &&
+                        cache_image.info.pixel_format == image_info.pixel_format &&
+                        !image_info.props.is_depth && !cache_image.info.props.is_depth &&
+                        !image_info.props.is_block && !cache_image.info.props.is_block &&
+                        image_info.guest_samples == 1 && cache_image.info.guest_samples == 1 &&
+                        cache_image.info.resources.layers == 1 && cache_image.info.resources.levels == 1 &&
+                        static_cast<u32>(slice) < image_info.resources.layers;
+                    if (preserve_color) {
+                        if (!merged_image_id) {
+                            merged_image_id = slot_images.insert(instance, runtime, slot_image_views, image_info);
+                            RegisterImage(merged_image_id);
+                            TrackImage(merged_image_id);
+                        }
+                        auto& target = slot_images[cache_image_id];
+                        auto& parent = slot_images[merged_image_id];
+                        RefreshImage(parent);
+                        RefreshImage(target);
+                        runtime.CopyMip(&target, &parent, mip, slice);
+                        static std::atomic<u64> transfers{};
+                        const auto count = 1 + transfers.fetch_add(1, std::memory_order_relaxed);
+                        if ((count & (count - 1)) == 0) {
+                            LOG_INFO(Render_Vulkan, "Preserved live color target: mip={} slice={} total={}",
+                                     mip, slice, count);
+                        }
+                    }
+                    slot_images[cache_image_id].binding.needs_rebind = 1u;
                     if (merged_image_id) {
                         GetImage(merged_image_id).binding.is_target = 1u;
                     }
@@ -1084,6 +1128,24 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
+    // Protect the enlarged guest range before either upload. Tracking only after recording
+    // the copy let a concurrent guest write escape invalidation while this new view was filled.
+    // The new watcher also keeps the old range protected when FreeImage drops its watcher.
+    TrackImage(new_image_id);
+
+    // A pool write may have dirtied the old view before a larger array/mip view is requested.
+    // Copying that stale host image over the freshly uploaded destination resurrects old texels.
+    // Refresh the source first; clean GPU-authored images take the existing no-op path.
+    RefreshImage(src_image);
+    // The copied layers can contain colors that only exist on the GPU.
+    // Initialize the expanded view's guest mip hashes during its first refresh,
+    // before overwriting those layers with the authoritative GPU copy.
+    new_image.flags |= src_image.flags & ImageFlagBits::GpuModified;
+#ifdef ISS_ANDROID_BIONIC
+    IssSession::grown_images.fetch_add(1, std::memory_order_relaxed);
+    if (True(src_image.flags & ImageFlagBits::GpuModified))
+        IssSession::gpu_grown_images.fetch_add(1, std::memory_order_relaxed);
+#endif
     RefreshImage(new_image);
     runtime.CopyImage(&src_image, &new_image);
 
@@ -1092,7 +1154,6 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     }
 
     FreeImage(image_id);
-    TrackImage(new_image_id);
     return new_image_id;
 }
 
@@ -1439,17 +1500,11 @@ void TextureCache::RefreshImage(Image& image) {
 
     if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
         False(image.flags & ImageFlagBits::CpuDirty)) {
-        // The image size should be less than page size to be considered MaybeCpuDirty
-        // So this calculation should be very uncommon and reasonably fast
-        // For now we'll just check up to 64 first pixels
+        // MarkAsMaybeDirty hashes the whole guest range. Comparing only an 8x8 prefix
+        // both mismatched that baseline and missed later changes to mips/layers or other texels.
+        // This rare path covers images whose page tracking was removed by neighboring writes.
         const auto addr = std::bit_cast<u8*>(image.info.guest_address);
-        const u32 w = std::min(image.info.size.width, u32(8));
-        const u32 h = std::min(image.info.size.height, u32(8));
-
-        const u32 s_w = image.info.props.is_block ? Common::DivCeil(w, 4u) : w;
-        const u32 s_h = image.info.props.is_block ? Common::DivCeil(h, 4u) : h;
-        const u32 size = s_w * s_h * (image.info.num_bits / 8);
-        const u64 hash = XXH3_64bits(addr, size);
+        const u64 hash = XXH3_64bits(addr, image.info.guest_size);
         if (image.hash == hash) {
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
             return;
@@ -1821,7 +1876,8 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 void TextureCache::GarbageCollectImages() {
     TlgStats::Timer gc_timer{TlgStats::t_gc};
     if (instance.CanReportMemoryUsage()) {
-        total_used_memory = instance.GetDeviceMemoryUsage();
+        const auto memory_budget = instance.GetMemoryBudgetSnapshot();
+        total_used_memory = memory_budget.usage;
         // tlg: on integrated GPUs (Steam Deck) the usage covers system-memory heaps holding
         // much more than images (buffers backing guest memory), and the startup budget left
         // ~1 GB after its 8 GB system reserve: usage stayed above the critical mark, so the
@@ -1854,6 +1910,28 @@ void TextureCache::GarbageCollectImages() {
     if (total_used_memory < trigger_gc_memory) {
         return;
     }
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+    // OnSubmit can run many times per frame. With unified memory a large buffer
+    // arena keeps heap usage above the soft threshold even after textures retire.
+    // Pace LRU scans while the heap is stable. A growing or critical heap, and
+    // explicit allocation recovery, must still be serviced immediately.
+    const auto gc_now = std::chrono::steady_clock::now();
+    const bool growing = total_used_memory > last_image_gc_usage &&
+                         total_used_memory - last_image_gc_usage >= 32_MB;
+    if (total_used_memory < critical_gc_memory && !growing && gc_now < next_image_gc) {
+        return;
+    }
+    // Do not repeatedly discard textures to reduce usage owned by other
+    // allocations. Back off only if we evicted and the heap did not shrink.
+    const bool stable_pressure = total_used_memory >= pressure_gc_memory &&
+        total_used_memory < critical_gc_memory && !growing &&
+        total_used_memory >= last_image_gc_usage;
+    image_gc_interval_ms = stable_pressure && last_image_gc_evicted
+        ? std::min(image_gc_interval_ms * 2, 250u) : 33u;
+    const auto evictions_before_scan = gc_evictions;
+    last_image_gc_usage = total_used_memory;
+    next_image_gc = gc_now + std::chrono::milliseconds(image_gc_interval_ms);
+#endif
     std::scoped_lock lock{mutex};
     bool pressured = false;
     bool aggresive = false;
@@ -1915,6 +1993,12 @@ void TextureCache::GarbageCollectImages() {
             return true;
         }
         auto& image = slot_images[image_id];
+        // Retained GPU images need neither a CPU readback wait nor staging invalidation.
+        // Pending copies are retired by ProcessDownloadImages even when this GC skips them.
+        if (image.SafeToDownload() && (image.info.IsTiled() || !pressured)) {
+            lru_cache.Touch(image.lru_id, gc_tick);
+            return false;
+        }
         ResolveReadbacks(image.info.guest_address, image.info.guest_size, true,
                          ReadbackSource::CacheCleanup);
         const bool download = image.SafeToDownload();
@@ -1939,7 +2023,11 @@ void TextureCache::GarbageCollectImages() {
             ++gc_evictions;
             evicting_bytes += Common::AlignUp(image.info.guest_size, 1024);
             // Bounds the staging memory held at once.
+#ifdef ISS_ANDROID_BIONIC
+            if (evicting_downloads >= 64_MB) { /* Android: shared-memory device, smaller batches */
+#else
             if (evicting_downloads >= 256_MB) {
+#endif
                 evict();
             }
         } else {
@@ -1978,6 +2066,9 @@ void TextureCache::GarbageCollectImages() {
         lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
     }
     evict();
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+    last_image_gc_evicted = gc_evictions != evictions_before_scan;
+#endif
     // tlg: evictions under memory pressure, at most every 5 s (TLG_FRAME_STATS or not).
     if (pressured || gc_downloads != 0) {
         const auto now = std::chrono::steady_clock::now();

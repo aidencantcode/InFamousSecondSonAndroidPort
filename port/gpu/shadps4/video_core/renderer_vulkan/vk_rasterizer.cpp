@@ -1,3 +1,4 @@
+#include "common/host_cpu.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -12,8 +13,13 @@
 #include <cmath>
 #include <unordered_set>
 #include <xxhash.h>
+#include "video_core/buffer_cache/region_manager.h"
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "tlg_toggles.h"
+#ifdef ISS_ANDROID_BIONIC
+#include "../../../shim/iss_fsr_diagnostics.h"
+#include "iss_session.h"
+#endif
 #include "tlg_settings.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_lighting_test.h"
@@ -37,6 +43,8 @@
 #include "video_core/renderer_vulkan/vk_occlusion.h"
 #include "video_core/buffer_cache/unified_memory.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/vk_fast_pipeline_memo.h"
+#include "iss_bionic_perf.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "tlg_threads.h"
@@ -47,6 +55,31 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
+
+namespace {
+// Bind the previous graphics pipeline only if the command buffer and the full
+// recording-state epoch match. All normal DrawRecord/DrawIndirectRecord paths
+// continue to resolve vertex buffers, resources, barriers and push constants.
+void FastBindGraphicsPipeline(vk::CommandBuffer cmdbuf, vk::Pipeline pipeline,
+                              u64 tick, u64 epoch) {
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+    static const bool enabled = [] {
+        const char* flag = std::getenv("ISS_FAST_PIPELINE_BIND");
+        return !flag || flag[0] != '0';
+    }();
+    if (enabled) {
+        static thread_local FastGraphicsPipelineMemo<vk::CommandBuffer, vk::Pipeline> cache;
+        if (!cache.NeedsBind(cmdbuf, pipeline, tick, epoch)) {
+            if (IssBionicPerf::Enabled()) {
+                IssBionicPerf::fast_pipeline_bind_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
+#endif
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+}
+} // namespace
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -97,6 +130,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
         scheduler.SetOwnerHook(&SchedulerOwnerHook, this);
     }
+    std::printf("GPU: draw execution: %s\n", draw_pipe ? "two-stage pipeline" : "direct");
     // tlg: this thread joins the texture binding helper before it changes image state.
     runtime.SetImageAccessHook(&JoinBindHelper, this);
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
@@ -296,6 +330,47 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     gbuffer_draw = camera_motion->Enabled() && std::popcount(key.mrt_mask) >= 5 && db_desc.first;
     if (gbuffer_draw) {
         camera_motion->OnGBufferPass(db_desc.first);
+#ifdef ISS_ANDROID_BIONIC
+        upscaler->ObserveIssSceneDepth(db_desc.first);
+        if (IssFsrDiagnostics::Enabled()) {
+            // Discover whether ISS exports native motion vectors in its MRTs.
+            // A camera inferred from one object's transform would corrupt temporal history.
+            // Read attachment descriptors only (no image download or GPU wait).
+            static std::array<u64, 12> inspected_layouts{};
+            static u32 inspected_count = 0;
+            const u64 ps_hash = pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash;
+            const auto& d = texture_cache.GetImage(db_desc.first);
+            // Distinct render-target layouts, not 12 shaders sharing the same G-buffer.
+            // Otherwise the first few material permutations would exhaust the census.
+            u64 layout = (u64(key.mrt_mask) << 32) ^ u64(d.info.pixel_format);
+            for (u32 slot = 0; slot < cb_descs.size(); ++slot) {
+                if (!(key.mrt_mask & (1u << slot)) || !cb_descs[slot].first) continue;
+                const auto& target = texture_cache.GetImage(cb_descs[slot].first);
+                layout = (layout * 1099511628211ull) ^ u64(target.info.pixel_format);
+                layout = (layout * 1099511628211ull) ^ u64(target.info.size.width);
+                layout = (layout * 1099511628211ull) ^ u64(target.info.size.height);
+            }
+            bool seen = false;
+            for (u32 n = 0; n < inspected_count; ++n) {
+                if (inspected_layouts[n] == layout) { seen = true; break; }
+            }
+            if (!seen && inspected_count < inspected_layouts.size()) {
+                inspected_layouts[inspected_count++] = layout;
+                std::printf("FSR3 ISS MRT: ps=%016llx mask=%02x depth=%s %ux%u",
+                            static_cast<unsigned long long>(ps_hash), key.mrt_mask,
+                            vk::to_string(d.info.pixel_format).c_str(), d.info.size.width,
+                            d.info.size.height);
+                for (u32 slot = 0; slot < cb_descs.size(); ++slot) {
+                    if (!(key.mrt_mask & (1u << slot)) || !cb_descs[slot].first) continue;
+                    const auto& target = texture_cache.GetImage(cb_descs[slot].first);
+                    std::printf(" cb%u=%s:%ux%u", slot,
+                                vk::to_string(target.info.pixel_format).c_str(),
+                                target.info.size.width, target.info.size.height);
+                }
+                std::printf("\n");
+            }
+        }
+#endif
     }
     if (upscaler->Enabled() && cb_descs[0].first) {
         upscaler->OnColorTarget(cb_descs[0].first);
@@ -412,6 +487,12 @@ bool Rasterizer::DrawPipeWanted() {
     if (env && env[0]) {
         return env[0] == '1';
     }
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+    // GoW3 Bionic uses the direct draw path on Android. Eight heterogeneous cores
+    // do not establish that another draw consumer and its handoffs improve throughput.
+    // Keep TLG_DRAW_PIPE=1 as an explicit A/B override, including the owner safeguards.
+    return false;
+#endif
     // Stage B spins while draws flow. Measured ahead with 16 threads (+19%) and with 4 cores /
     // 8 threads (taskset, Steam Deck-like: +18%).
     return TlgThreads::Available() >= 8;
@@ -492,7 +573,7 @@ void Rasterizer::DrainDrawPipe(u32 reason, u32 line, const char* function) {
     if (!draw_pipe || !OnStageA()) {
         return;
     }
-    static const bool stats = std::getenv("TLG_FRAME_STATS") != nullptr;
+    static const bool stats = DrawPipe::CollectTiming();
     if (!stats) {
         draw_pipe->Drain(reason);
         return;
@@ -795,6 +876,18 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     return true;
 }
 
+#ifdef ISS_ANDROID_BIONIC
+void Rasterizer::SetIssSubmissionCamera(const TlgIssCameraSet& samples) {
+    // RunInOrder already copies task bytes into the recording queue. Reuse it
+    // rather than publishing a mutable shared camera across stage A/stage B.
+    RunInOrder([](Rasterizer& self, const u8* data) {
+        TlgIssCameraSet snapshot{};
+        std::memcpy(&snapshot, data, sizeof(snapshot));
+        self.camera_motion->SetIssSubmissionCameraSet(snapshot);
+    }, &samples, sizeof(samples));
+}
+#endif
+
 namespace {
 void RunCommandTask(Rasterizer&, const u8* data) {
     auto* command = *reinterpret_cast<Common::UniqueFunction<void>* const*>(data);
@@ -948,20 +1041,20 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
 }
 
 void Rasterizer::PrintPipeStats() {
-    static const bool stats = std::getenv("TLG_FRAME_STATS") != nullptr;
+    static const bool stats = DrawPipe::CollectTiming();
     if (!stats || (draw_pipe->packets & 1023) != 0) {
         return;
     }
     static auto window = std::chrono::steady_clock::now();
     static u64 last_packets = 0, last_drains = 0, last_drain_cycles = 0, last_busy = 0;
     static u64 last_ring_waits = 0, last_ring_cycles = 0, last_spin = 0, last_sleeps = 0;
-    static u64 last_tsc = __rdtsc();
+    static u64 last_tsc = Common::FencedRDTSC();
     const auto now = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(now - window).count();
     if (seconds < 5.0) {
         return;
     }
-    const u64 tsc = __rdtsc();
+    const u64 tsc = Common::FencedRDTSC();
     const double cycles = double(tsc - last_tsc);
     const u64 busy = draw_pipe->busy_cycles.load(std::memory_order_relaxed);
     const u64 spin = draw_pipe->spin_cycles.load(std::memory_order_relaxed);
@@ -1140,6 +1233,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (camera_motion->Enabled() && regs.color_buffers[0] &&
         FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
         scene_started = false;
+        upscaler->OnDisplayPassStart();
         camera_motion->OnDisplayPass(cb_descs[0].first);
         if (upscaler->OnFrameStart()) {
             object_motion->InvalidateHistory();
@@ -1185,11 +1279,24 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             ResolveIndexBuffer(index_offset);
         }
     }
-    EmitVertexBuffers();
-    if (is_indexed) {
-        EmitIndexBuffer();
+    // Use the exact same per-pass eligibility as Scheduler::BeginRendering.
+    // Global NativeSecondaryRequested() previously reordered bindings even
+    // for primary fallbacks, including critical color-output passes.
+    const bool native_graphics = scheduler.WillUseNativeSecondary(state);
+    // Primary fallback binds descriptors/vertex state BEFORE BeginRendering.
+    // If the preceding pass used a secondary buffer, those commands would
+    // otherwise be swallowed by the previous secondary, then the next
+    // primary color pass draws with missing state (blank image).
+    if (!native_graphics && scheduler.IsNativeSecondaryRendering()) {
+        scheduler.EndRendering();
+    }
+    if (!native_graphics) {
+        EmitVertexBuffers();
+        if (is_indexed) EmitIndexBuffer();
     }
 
+    // The outstanding memory barriers MUST be placed on the primary before
+    // vkCmdBeginRendering, even when secondary Vulkan recording is enabled.
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
@@ -1199,7 +1306,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     push_data.xoffset *= target_scale[0];
     push_data.yscale *= target_scale[1];
     push_data.yoffset *= target_scale[1];
-    if (motion_draw && motion_geometry) {
+    // A sealed scene must publish neutral motion for this draw. Do not inherit
+    // an earlier opaque draw's parameter if the late pass skips preparation.
+    push_data.motion_param = 0;
+    if (motion_draw && motion_geometry && object_motion->Collecting() &&
+        !TlgToggle::Disabled(1u << 29)) {
         const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
         const auto [base_vertex, first_instance] =
             GetDrawOffsets(regs, vs, pipeline->GetFetchShader());
@@ -1234,7 +1345,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                                palette);
             }
         }
-        push_data.motion_param = 0;
         if (!gated || object_motion->Moving({.shader = vs.pgm_hash,
                                              .geometry = motion_geometry,
                                              .indices = index_address,
@@ -1281,20 +1391,40 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             });
         }
     }
-    pipeline->BindResources(set_writes, set_write_index, push_data);
+    // Original path unchanged; Native Passes moves descriptor bindings into
+    // the secondary after vkCmdBeginRendering because the secondary does not
+    // inherit vkCmdBindDescriptorSets/vkCmdPushConstants from the primary.
+    if (!native_graphics) {
+        pipeline->BindResources(set_writes, set_write_index, push_data);
+    }
     // tlg: jitter geometry drawn with the scene depth, not full-screen passes (a shifted
     // full-screen quad leaves an edge column unwritten).
     draw_jitter = {};
+#ifdef ISS_ANDROID_BIONIC
+    if (!regs.IsClipDisabled() && regs.depth_control.depth_enable) {
+        draw_jitter = upscaler->IssGeometryJitter(db_desc.first);
+    }
+#else
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth() &&
         (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
         draw_jitter = upscaler->Jitter();
     }
-    UpdateDynamicState(pipeline, is_indexed);
+#endif
+    if (!native_graphics) UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
     if (FrameRecord::IsRecording()) [[unlikely]] {
         RecordFrameInputs(pipeline, draw_prepared, &state, is_indexed, index_offset, nullptr);
     }
     scheduler.BeginRendering(state);
+    if (native_graphics) {
+        // Draw-scoped GPU state belongs to the exact command buffer that
+        // executes the draw. In particular, no graphics state is inherited
+        // from its parent primary by a Vulkan secondary command buffer.
+        EmitVertexBuffers();
+        if (is_indexed) EmitIndexBuffer();
+        pipeline->BindResources(set_writes, set_write_index, push_data);
+        UpdateDynamicState(pipeline, is_indexed);
+    }
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
@@ -1306,6 +1436,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_vertex = vertex_offset;
     const u32 first_instance = instance_offset;
+    const u64 fast_bind_tick = scheduler.CurrentTick();
+    const u64 fast_bind_epoch = scheduler.DescriptorStreamEpoch();
+#ifdef ISS_ANDROID_BIONIC
+    const auto* profile_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const int profile_query = scheduler.BeginReadbackOp({0, vs_info.pgm_hash, profile_ps ? profile_ps->pgm_hash : 0});
+#endif
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const auto draw = [&] {
             if (is_indexed) {
@@ -1315,13 +1451,16 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
             }
         };
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        FastBindGraphicsPipeline(cmdbuf, handle, fast_bind_tick, fast_bind_epoch);
         draw();
         if (square) [[unlikely]] {
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, square);
+            FastBindGraphicsPipeline(cmdbuf, square, fast_bind_tick, fast_bind_epoch);
             draw();
         }
     });
+#ifdef ISS_ANDROID_BIONIC
+    scheduler.EndReadbackOp(profile_query);
+#endif
     if (FrameCapture::Active()) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         FrameCapture::Draw(vs_info.pgm_hash, ps ? ps->pgm_hash : 0, num_indices, num_instances);
@@ -1411,6 +1550,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
+    const auto& regs = Regs();
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
     const u32 max_count = indirect.max_count;
@@ -1433,9 +1573,23 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     SubmitIfWorkPiledUp(state);
     scheduler.CountWork();
 
-    BindVertexBuffers(pipeline);
-    if (is_indexed) {
-        BindIndexBuffer();
+    // Use the exact same per-pass eligibility as Scheduler::BeginRendering.
+    // Global NativeSecondaryRequested() previously reordered bindings even
+    // for primary fallbacks, including critical color-output passes.
+    const bool native_graphics = scheduler.WillUseNativeSecondary(state);
+    // Primary fallback binds descriptors/vertex state BEFORE BeginRendering.
+    // If the preceding pass used a secondary buffer, those commands would
+    // otherwise be swallowed by the previous secondary, then the next
+    // primary color pass draws with missing state (blank image).
+    if (!native_graphics && scheduler.IsNativeSecondaryRendering()) {
+        scheduler.EndRendering();
+    }
+    if (native_graphics) {
+        ResolveVertexBuffers(pipeline, nullptr);
+        if (is_indexed) ResolveIndexBuffer(0);
+    } else {
+        BindVertexBuffers(pipeline);
+        if (is_indexed) BindIndexBuffer();
     }
 
     const auto [buffer, base] =
@@ -1468,17 +1622,31 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     push_data.xoffset *= target_scale[0];
     push_data.yscale *= target_scale[1];
     push_data.yoffset *= target_scale[1];
-    pipeline->BindResources(set_writes, set_write_index, push_data);
+    if (!native_graphics) {
+        pipeline->BindResources(set_writes, set_write_index, push_data);
+    }
     draw_jitter = {};
+#ifdef ISS_ANDROID_BIONIC
+    if (!regs.IsClipDisabled() && regs.depth_control.depth_enable) {
+        draw_jitter = upscaler->IssGeometryJitter(db_desc.first);
+    }
+#else
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth()) {
         draw_jitter = upscaler->Jitter();
     }
-    UpdateDynamicState(pipeline, is_indexed);
+#endif
+    if (!native_graphics) UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
     if (FrameRecord::IsRecording()) [[unlikely]] {
         RecordFrameInputs(pipeline, nullptr, &state, is_indexed, 0, &indirect);
     }
     scheduler.BeginRendering(state);
+    if (native_graphics) {
+        EmitVertexBuffers();
+        if (is_indexed) EmitIndexBuffer();
+        pipeline->BindResources(set_writes, set_write_index, push_data);
+        UpdateDynamicState(pipeline, is_indexed);
+    }
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
@@ -1488,12 +1656,18 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const u64 args_offset = base;
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
+    const u64 fast_bind_tick = scheduler.CurrentTick();
+    const u64 fast_bind_epoch = scheduler.DescriptorStreamEpoch();
+#ifdef ISS_ANDROID_BIONIC
+    const auto* profile_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const int profile_query = scheduler.BeginReadbackOp({1, pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash, profile_ps ? profile_ps->pgm_hash : 0});
+#endif
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         for (const vk::Pipeline bound : {handle, square}) {
             if (!bound) {
                 break;
             }
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, bound);
+            FastBindGraphicsPipeline(cmdbuf, bound, fast_bind_tick, fast_bind_epoch);
             if (is_indexed) {
                 if (counts) {
                     cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
@@ -1508,6 +1682,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             }
         }
     });
+#ifdef ISS_ANDROID_BIONIC
+    scheduler.EndReadbackOp(profile_query);
+#endif
     DebugState.IncDrawCall();
 
     ResetBindings(false);
@@ -1544,7 +1721,27 @@ void Rasterizer::SubmitIfWorkPiledUp(const RenderState& next_state) {
         const char* env = std::getenv("TLG_SUBMIT_DRAWS");
         return env && *env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 1024u;
     }();
-    if (limit == 0 || scheduler.WorkSinceSubmit() < limit ||
+    // Do not cut a batch immediately before the existing draw-limit submission:
+    // that would add an empty second command buffer instead of parallel work.
+    const auto work = scheduler.WorkSinceSubmit();
+    bool early = false;
+#ifdef ISS_ANDROID_BIONIC
+    if (limit && work < limit &&
+        IssSession::hybrid_reads.load(std::memory_order_relaxed) &&
+        scheduler.WillBeginRendering(next_state) &&
+        !Pipeline::deferred_binds.load(std::memory_order_relaxed) &&
+        !FrameRecord::IsRecording() && !FrameCapture::Active()) {
+        const auto tick = scheduler.CurrentTick();
+        scheduler.feedback_submit.NoteBoundary(tick, work);
+        early = scheduler.feedback_submit.AtBoundary(tick, work, limit,
+            [&](u64 prior) { return scheduler.IsFree(prior); });
+    }
+#endif
+    if (!early && (limit == 0 || work < limit) &&
+        !FrameRecord::IsRecording() && !FrameCapture::Active()) {
+        scheduler.SplitRecordingAtBoundary(next_state);
+    }
+    if ((!early && (limit == 0 || work < limit)) ||
         !scheduler.WillBeginRendering(next_state)) {
         return;
     }
@@ -1632,6 +1829,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
     }
+#ifdef ISS_ANDROID_BIONIC
+    const int profile_query = scheduler.BeginReadbackOp({2, cs.pgm_hash, 0});
+#endif
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (Scheduler::FullBarriers()) {
             Scheduler::RecordFullBarrier(cmdbuf);
@@ -1642,8 +1842,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             Scheduler::RecordFullBarrier(cmdbuf);
         }
     });
+#ifdef ISS_ANDROID_BIONIC
+    scheduler.EndReadbackOp(profile_query);
+#endif
     DebugState.IncDispatch();
-    scheduler.CountWork();
+    scheduler.CountWork(true);
 
     // tlg diagnostics: TLG_DIAG_IMAGES=1 writes the images a dispatch read and wrote, after
     // it, while a frame capture records (TLG_CAPTURE_TRIGGER).
@@ -1714,6 +1917,9 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const auto bind = ComputeBind(pipeline);
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
+#ifdef ISS_ANDROID_BIONIC
+    const int profile_query = scheduler.BeginReadbackOp({3, pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 0});
+#endif
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (Scheduler::FullBarriers()) {
             Scheduler::RecordFullBarrier(cmdbuf);
@@ -1724,8 +1930,11 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
             Scheduler::RecordFullBarrier(cmdbuf);
         }
     });
+#ifdef ISS_ANDROID_BIONIC
+    scheduler.EndReadbackOp(profile_query);
+#endif
     DebugState.IncDispatch();
-    scheduler.CountWork();
+    scheduler.CountWork(true);
 
     ResetBindings(true);
     scheduler.KickRecording();
@@ -1938,9 +2147,9 @@ u64 Rasterizer::Flush() {
     return current_tick;
 }
 
-void Rasterizer::Finish() {
+void Rasterizer::Finish(std::source_location caller) {
     DrainDrawPipe();
-    scheduler.Finish();
+    scheduler.Finish(caller);
 }
 
 // tlg (i3-pc 25f247c): a game that binds a heap whole and read-only (inFAMOUS: 0.5 and 2.5 GB
@@ -2211,7 +2420,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
 
     bool uses_dma = false;
 
-    static const bool stats = std::getenv("TLG_FRAME_STATS") != nullptr;
+    static const bool stats = DrawPipe::CollectTiming();
     if (stats && ((helper_full + helper_partial + helper_serial) & 1023) == 0) {
         static auto window = std::chrono::steady_clock::now();
         const auto now = std::chrono::steady_clock::now();
@@ -2328,20 +2537,15 @@ void Rasterizer::EmitVertexBuffers() {
     auto& v = vertex_binds;
     const bool dynamic_input = instance.IsVertexInputDynamicState();
     const u32 num_buffers = v.num_buffers;
-    scheduler.ReserveRecordData(
-        v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
-        num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
     if (dynamic_input) {
-        scheduler.Record([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
-                          attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
-                              v.attributes.data(), v.attributes.size()})](
-                             vk::CommandBuffer cmdbuf) {
-            cmdbuf.setVertexInputEXT(bindings, attributes);
-        });
+        scheduler.RecordVertexInput({v.bindings.data(), v.bindings.size()},
+                                    {v.attributes.data(), v.attributes.size()});
     }
     if (num_buffers == 0) {
         return;
     }
+    scheduler.ReserveRecordData(
+        num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
     const auto buffers = scheduler.RecordData(std::span<const vk::Buffer>{v.host_buffers.data(), num_buffers});
     const auto offsets = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_offsets.data(), num_buffers});
     if (dynamic_input) {
@@ -2394,7 +2598,8 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         // If there are no bindings, there is nothing further to do.
         return;
     }
-    if (motion_draw && !guest_buffers.empty()) {
+    if (motion_draw && object_motion->Collecting() && !TlgToggle::Disabled(1u << 29) &&
+        !guest_buffers.empty()) {
         // Include every stream: identical position buffers can be paired with different
         // skinning/instance data. Index topology and base offsets are matched separately.
         motion_geometry = ready ? ready->buffers_hash
@@ -2712,6 +2917,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                      constant_ring->Data(ring->offset), ring->size);
             }
             if (!desc.IsSpecial()) {
+#ifdef ISS_ANDROID_BIONIC
+                if (gbuffer_draw && camera_motion->NeedGBufferSamples(stage.pgm_hash, buffer_index, ring->size)) {
+                    camera_motion->ObserveGBufferBinding(stage.pgm_hash, buffer_index,
+                                                          ring->size,
+                                                          constant_ring->Data(ring->offset));
+                }
+#endif
                 if (ring->size == 864 && gbuffer_draw &&
                     memory->IsValidGpuMapping(ring->address, 0)) {
                     camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
@@ -2773,6 +2985,22 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         } else {
             const auto vsharp =
                 prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
+#ifdef ISS_ANDROID_BIONIC
+            // Direct Bionic draw path has no RingBinding. Sample the actual
+            // non-ring constant source too; only when its full range is mapped.
+            if (gbuffer_draw && camera_motion->NeedGBufferSamples(stage.pgm_hash, buffer_index, vsharp.GetSize()) &&
+                vsharp.base_address != 0 && vsharp.GetSize() >= 24 &&
+                vsharp.GetSize() <= 65536 &&
+                memory->IsValidGpuMapping(vsharp.base_address, 0) &&
+                memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()) ==
+                    vsharp.GetSize()) {
+                std::array<u8, 256> sampled{};
+                memory->CopySparseMemory(vsharp.base_address, sampled.data(),
+                                         std::min<u32>(vsharp.GetSize(), sampled.size()));
+                camera_motion->ObserveGBufferBinding(
+                    stage.pgm_hash, buffer_index, vsharp.GetSize(), sampled.data());
+            }
+#endif
             if (vsharp.GetSize() == 864 && gbuffer_draw &&
                 memory->IsValidGpuMapping(vsharp.base_address, 0)) {
                 camera_motion->OnConstants(reinterpret_cast<const float*>(vsharp.base_address));
@@ -3175,8 +3403,21 @@ u64 Rasterizer::SamplerSetKey(const Shader::Info& stage, const PreparedStage* pr
     // GetSampler's inputs: the S#s, the border color base, the per-sampler depth flags and the
     // LOD bias of this draw.
     const u32 count = static_cast<u32>(stage.samplers.size());
-    u64 key =
-        count ? XXH3_64bits(prepared->sampler_sharps, count * sizeof(AmdGpu::Sampler)) : 0;
+    // Bionic normally disables speculative draw-preparation workers. Hash the live
+    // sampler sharps directly for the same resource-validating memo path in that mode.
+    u64 key = 0;
+    if (count) {
+        if (prepared) {
+            key = XXH3_64bits(prepared->sampler_sharps, count * sizeof(AmdGpu::Sampler));
+        } else {
+            std::array<AmdGpu::Sampler, Shader::NUM_SAMPLERS> current{};
+            if (count > current.size()) return 0;
+            for (u32 i = 0; i < count; ++i) {
+                current[i] = stage.samplers[i].GetSharp(stage);
+            }
+            key = XXH3_64bits(current.data(), count * sizeof(AmdGpu::Sampler));
+        }
+    }
     const u64 border_color_base = Regs().ta_bc_base.base_addr;
     key = HashCombine(key, border_color_base);
     key = HashCombine(key, u64(std::bit_cast<u32>(sampler_lod_bias)));
@@ -3198,7 +3439,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
     // memo when a sampler was destroyed (its LRU ids may be gone or reused).
     bool memo = false;
     bool store = false;
-    if (set_slot != nullptr && set_slot->key != 0 && prepared != nullptr &&
+    if (set_slot != nullptr && set_slot->key != 0 && count <= Shader::NUM_SAMPLERS &&
         !TlgToggle::Disabled(TlgToggle::SamplerSetMemo)) {
         const u64 generation = texture_cache.SamplerGeneration();
         const u64 key = SamplerSetKey(stage, prepared);
@@ -3274,7 +3515,21 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                                      u32 first_image_idx, bool& barrier, TextureSet*& slot) {
     const u32 count = static_cast<u32>(stage.images.size());
-    if (!prepared || count == 0 || count > TextureSet::MaxImages ||
+    // Stage Bind Memo: the Android default has no draw-preparation workers. With
+    // ISS_STAGE_BIND_MEMO=1 (default on Bionic), derive the exact live texture
+    // descriptors here instead of rejecting every draw that lacks PreparedStage.
+    // Every hit STILL validates backing generations, freshness and image layouts,
+    // and replays the transitions / in-flight LRU usage of the original path.
+    static const bool enable_unprepared = [] {
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+        const char* value = std::getenv("ISS_STAGE_BIND_MEMO");
+        return !value || value[0] != '0';
+#else
+        return false;
+#endif
+    }();
+    if ((!prepared && !enable_unprepared) || count == 0 ||
+        count > TextureSet::MaxImages ||
         TlgToggle::Disabled(TlgToggle::TextureSetMemo) || FrameCapture::Active()) {
         return false;
     }
@@ -3283,7 +3538,18 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             return false;
         }
     }
-    u64 key = XXH3_64bits_withSeed(prepared->image_hashes, count * sizeof(u64),
+    // PreparedStage supplies prehashed T#s on desktop. On ARM64 derive the same
+    // stable key from the current guest sharps; neither guest memory pointers
+    // nor the Vulkan view are cached merely by a hash.
+    std::array<u64, TextureSet::MaxImages> live_hashes{};
+    const u64* hashes = prepared ? prepared->image_hashes : live_hashes.data();
+    if (!prepared) {
+        for (u32 i = 0; i < count; ++i) {
+            const auto sharp = stage.images[i].GetSharp(stage);
+            live_hashes[i] = ImageDescHash(sharp, stage.images[i]);
+        }
+    }
+    u64 key = XXH3_64bits_withSeed(hashes, count * sizeof(u64),
                                    reinterpret_cast<u64>(&stage));
     key |= 1; // 0 marks an empty slot
     auto& set = texture_sets[key % texture_sets.size()];
@@ -3292,16 +3558,18 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     const bool match = set.key == key && set.stage == &stage && set.count == count &&
                        set.generation == generation &&
                        set.scene_generation == scene_targets->Generation() &&
-                       std::equal(set.hashes.begin(), set.hashes.begin() + count,
-                                  prepared->image_hashes);
+                       std::equal(set.hashes.begin(), set.hashes.begin() + count, hashes);
     if (!match) {
         ++texture_set_why[set.key != key ? 0 : set.generation != generation ? 1 : 3];
         ++texture_set_misses;
+        if (!prepared && IssBionicPerf::Enabled()) {
+            IssBionicPerf::stage_bind_memo_misses.fetch_add(1, std::memory_order_relaxed);
+        }
         set.key = key;
         set.stage = &stage;
         set.count = 0;
         set.generation = ~0ull;
-        std::copy_n(prepared->image_hashes, count, set.hashes.begin());
+        std::copy_n(hashes, count, set.hashes.begin());
         return false;
     }
     // Every image still has the backing its view belongs to and needs no refresh.
@@ -3323,11 +3591,17 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             (upscaler->Enabled() && upscaler->RedirectsSampled(entry.id))) {
             ++texture_set_why[2];
             ++texture_set_misses;
+            if (!prepared && IssBionicPerf::Enabled()) {
+                IssBionicPerf::stage_bind_memo_misses.fetch_add(1, std::memory_order_relaxed);
+            }
             set.generation = ~0ull;
             return false;
         }
     }
     ++texture_set_hits;
+    if (!prepared && IssBionicPerf::Enabled()) {
+        IssBionicPerf::stage_bind_memo_hits.fetch_add(1, std::memory_order_relaxed);
+    }
     // `slot` stays the hit set: BindSamplers reuses the samplers it resolved (SamplerSetMemo).
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
@@ -3729,6 +4003,48 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         state.height = proxy.height;
         target_scale = {float(size.width) / 1920.0f, float(size.height) / 1080.0f};
     }
+    // Exact formats inherited by secondary Vulkan commands. The existing
+    // graphics pipeline uses LiverpoolToVK::SurfaceFormat/DepthFormat. Restrict
+    // the pilot to ordinary 1x attachments, no mixed samples or feedback loops.
+    static const bool arm64_native_secondary_requested = [] {
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+        const char* e = std::getenv("ISS_NATIVE_PASSES_ARM64_SECONDARY");
+        return e && e[0] == '1';
+#else
+        return false;
+#endif
+    }();
+    if (arm64_native_secondary_requested &&
+        state.num_color_attachments <= state.native_color_formats.size() &&
+        key.num_samples == 1 && key.depth_samples <= 1 &&
+        !attachment_feedback_loop) {
+        bool eligible = true;
+        for (u32 i = 0; i < state.num_color_attachments; ++i) {
+            if (!state.color_attachments[i].image_view) {
+                // A native secondary must not assume an attachment that is
+                // absent even when the graphics pipeline has a format for it.
+                eligible = false;
+                state.native_color_formats[i] = vk::Format::eUndefined;
+                continue;
+            }
+            if (key.color_samples[i] > 1) eligible = false;
+            const auto& buffer = key.color_buffers[i];
+            state.native_color_formats[i] = instance.GetSupportedFormat(
+                LiverpoolToVK::SurfaceFormat(buffer.data_format, buffer.num_format),
+                vk::FormatFeatureFlagBits2::eColorAttachment);
+        }
+        if (state.depth_stencil_attachment.has_depth ||
+            state.depth_stencil_attachment.has_stencil) {
+            const auto depth_format = instance.GetSupportedFormat(
+                LiverpoolToVK::DepthFormat(key.z_format, key.stencil_format),
+                vk::FormatFeatureFlagBits2::eDepthStencilAttachment);
+            state.native_depth_format =
+                state.depth_stencil_attachment.has_depth ? depth_format : vk::Format::eUndefined;
+            state.native_stencil_format =
+                state.depth_stencil_attachment.has_stencil ? depth_format : vk::Format::eUndefined;
+        }
+        state.native_eligible = eligible ? 1 : 0;
+    }
     if (census_on) {
         std::array<const VideoCore::ImageInfo*, AmdGpu::NUM_COLOR_BUFFERS> colors{};
         for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
@@ -3813,6 +4129,10 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
     if (!is_gds) {
         texture_cache.ClearMeta(address);
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
+            if (Scheduler::HostCopyRangesEnabled()) {
+                WaitHostCopiesFor(address, num_bytes);
+                WaitDeferredSignals();
+            }
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
             return;
@@ -3834,6 +4154,10 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
             // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
+            if (Scheduler::HostCopyRangesEnabled()) {
+                WaitHostCopiesFor(dst, num_bytes);
+                WaitDeferredSignals();
+            }
             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
             return;
         }
@@ -4016,7 +4340,18 @@ bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks, bool nowait) {
     return true;
 }
 
+// COND_EXEC is evaluated by the host command processor, including in Relaxed mode.
+// Its opcode already drains queued draws before reaching this point.
+void Rasterizer::PrepareConditionalRead(VAddr addr) {
+    if (!IsMapped(addr, sizeof(u32))) return;
+    texture_cache.ResolveReadbacks(addr, sizeof(u32), true, VideoCore::ReadbackSource::CpuRead);
+    buffer_cache.PrepareConditionalRead(addr);
+}
+
 bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks, bool lagged) {
+#ifdef ISS_ANDROID_BIONIC
+    IssSession::ReadFaultSample sample(!assume_locks);
+#endif
     // tlg: a lagged read takes the bytes already in memory (the GPU data of an earlier frame)
     // and only queues the copy for the next read: no draw pipe drain, no GPU wait.
     if (lagged && !assume_locks && IsMapped(addr, size) && buffer_cache.LaggedRead(addr, size)) {
@@ -4027,14 +4362,23 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks, bool lagged
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
-    const bool image_readback =
-        texture_cache.ResolveReadbacks(addr, size, assume_locks, VideoCore::ReadbackSource::CpuRead);
+    const bool image_readback = [&] {
+#ifdef ISS_ANDROID_BIONIC
+        IssReadCost::Timer timer{IssReadCost::Image};
+#endif
+        return texture_cache.ResolveReadbacks(addr, size, assume_locks, VideoCore::ReadbackSource::CpuRead);
+    }();
     // tlg: without GPU-modified buffer data there is nothing to download: the guest thread no
     // longer waits for the GPU command thread to reach its request (~3 ms per fault in inFAMOUS,
     // hundreds per second). TLG_FAST_READ_FAULT=0 restores the round trip.
     static const bool fast = [] { const char* e = std::getenv("TLG_FAST_READ_FAULT"); return !(e && *e == '0'); }();
     if (fast && !assume_locks && !buffer_cache.IsRegionGpuModified(addr, size)) {
-        buffer_cache.ReleaseReadProtection(addr, size);
+        // Hybrid tracks GPU dirtiness and read protection together under the
+        // region lock. A clean observation needs no transition. A GPU writer
+        // can re-protect this page immediately after the lock-free query.
+        if (!VideoCore::RegionManager::HybridReadProtectionEnabled()) {
+            buffer_cache.ReleaseReadProtection(addr, size);
+        }
     } else if (!assume_locks && !image_readback && buffer_cache.TryEagerRead(addr, size)) {
         // tlg: served from the copy made at the last fence (TLG_EAGER_READBACK). Not after an
         // image readback: that resolved newer data the buffer copy would overwrite.
@@ -4517,6 +4861,12 @@ void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) cons
     dynamic_state.SetBlendConstants(regs.blend_constants);
     dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
     dynamic_state.SetAttachmentFeedbackLoopEnabled(attachment_feedback_loop);
+}
+
+void Rasterizer::IssAaOutputMarker(u64 gpu_addr, u32 width, u32 height, u64 aa_input_addr) {
+    // Respect the command stream order even with pipelined Vulkan draws.
+    DrainDrawPipe(5);
+    upscaler->OnIssAaOutputMarker(gpu_addr, width, height, aa_input_addr);
 }
 
 void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) {

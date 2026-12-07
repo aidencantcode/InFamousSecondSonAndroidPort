@@ -23,6 +23,8 @@ uint64_t runtime_read_tsc() { return runtime_process_time_counter(); }
 int32_t* runtime_errno() { std::abort(); }
 int runtime_memory_write_backing(uintptr_t, const void*, uint64_t) { std::abort(); }
 int runtime_memory_fill_backing(uintptr_t, int, uint64_t) { std::abort(); }
+int runtime_memory_write_backing_cpu(uintptr_t, const void*, uint64_t) { std::abort(); }
+int runtime_memory_cpu_write_can_queue(void) { std::abort(); }
 int runtime_memory_read_backing(uintptr_t, void*, uint64_t) { std::abort(); }
 void* runtime_memory_backing_view(uintptr_t, uint64_t) { return nullptr; } // TLG_UNIFIED_MEMORY off
 void runtime_report() {}

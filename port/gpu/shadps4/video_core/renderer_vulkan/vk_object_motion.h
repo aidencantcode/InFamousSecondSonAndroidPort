@@ -29,11 +29,21 @@ public:
         return enabled;
     }
 
+    /// Late passes keep their compiled motion output slot, but cannot change the
+    /// opaque motion pair or any of its CPU history after the depth boundary.
+    [[nodiscard]] bool Collecting() const noexcept {
+#ifdef ISS_ANDROID_BIONIC
+        return enabled && !scene_sealed;
+#else
+        return enabled;
+#endif
+    }
+
     using DrawInfo = Motion::Draw;
     u32 PrepareDraw(const DrawInfo& draw);
     /// Small skeletons: whether the bone palette changed (Motion::History::Moving).
     bool Moving(const Motion::History::GateKey& key, u64 palette) {
-        return history.Moving(key, palette);
+        return Collecting() && history.Moving(key, palette);
     }
     /// Index range and topology hash of an indexed draw, reused across frames.
     template <class Scan>
@@ -44,6 +54,12 @@ public:
 
     /// Rendering of a motion pipeline: the motion attachment (render-target size).
     void Attach(RenderState& state, u32 width, u32 height);
+
+#ifdef ISS_ANDROID_BIONIC
+    /// Seal the opaque motion attachment at the same boundary as scene depth.
+    /// Later guest passes may reuse depth/MRTs; they must not replace this pair.
+    void SealIssScene() noexcept { scene_sealed = true; }
+#endif
 
     /// Start of a frame (display pass).
     void OnFrameStart();
@@ -74,7 +90,13 @@ private:
     static constexpr u32 ParamsPerFrame = 8192;
     // Positions (device local): two halves (current/previous frame) of vec4; element 0 is reserved.
     static constexpr u32 PositionsPerFrame = 4u << 20;
+#ifdef ISS_ANDROID_BIONIC
+    // Shared ISS meshes can change occurrence order after visibility culling.
+    // Do not interpret another instance's vertex history as object motion.
+    Motion::History history{PositionsPerFrame, true};
+#else
     Motion::History history{PositionsPerFrame};
+#endif
     Motion::IndexRangeCache index_ranges;
     std::array<u64, FrameSlots> params_ticks{};
     vk::Buffer params_buffer{};
@@ -88,6 +110,9 @@ private:
     VideoCore::UniqueImage image;
     vk::UniqueImageView view;
     u32 image_width = 0, image_height = 0;
+#ifdef ISS_ANDROID_BIONIC
+    bool scene_sealed = false;
+#endif
     bool written = false; ///< this frame's vectors are in the image
     vk::ImageLayout image_layout = vk::ImageLayout::eUndefined;
 };

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <array>
+#include <cstdlib>
 #include <span>
 #include <thread>
 
@@ -13,6 +15,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
+#include "video_core/renderer_vulkan/vk_descriptor_replay_memo.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "common/path_util.h"
 #include "video_core/renderer_vulkan/vk_wave_stats.h"
@@ -23,6 +26,40 @@
 #include <mutex>
 
 namespace Vulkan {
+
+namespace {
+using ReplayCache = DescriptorReplayMemo<vk::CommandBuffer, vk::PipelineLayout,
+                                         VkDescriptorUpdateTemplate>;
+ReplayCache& ReplayMemo() {
+    // Scheduler's recording workers each own their command buffer state.
+    static thread_local ReplayCache memo;
+    return memo;
+}
+
+bool UseDescriptorReplay() {
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+    static const bool enabled = [] {
+        const char* value = std::getenv("TLG_DESCRIPTOR_REPLAY");
+        return !value || value[0] != '0';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool UseDescriptorDelta() {
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+    static const bool enabled = [] {
+        const char* value = std::getenv("TLG_DESCRIPTOR_DELTA");
+        return value && value[0] == '1';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+} // namespace
 
 Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorHeap& desc_heap_,
                    const Shader::Profile& profile_, vk::PipelineCache pipeline_cache,
@@ -67,6 +104,90 @@ vk::Pipeline Pipeline::BuiltHandle() const {
     return vk::Pipeline{build->handle.load(std::memory_order_acquire)};
 }
 
+void Pipeline::BuildDescriptorTemplate(std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+    static const bool enabled = [] {
+#if defined(__ANDROID__) && defined(ISS_ANDROID_BIONIC)
+        const char* env = std::getenv("TLG_DESCRIPTOR_TEMPLATES");
+        return !(env && *env == '0');
+#else
+        return false;
+#endif
+    }();
+    const auto push = VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPushDescriptorSetWithTemplateKHR;
+    const bool available = push && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDescriptorUpdateTemplate &&
+                           VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyDescriptorUpdateTemplate;
+    static std::once_flag reported;
+    std::call_once(reported, [&] {
+        std::printf("GPU: descriptor templates policy=%s available=%d\n",
+                    enabled ? "on" : "off", available ? 1 : 0);
+    });
+    if (!enabled || !available || !uses_push_descriptors || bindings.empty()) {
+        return;
+    }
+    DescriptorTemplateData data;
+    std::vector<vk::DescriptorUpdateTemplateEntry> entries;
+    entries.reserve(bindings.size());
+    for (const auto& binding : bindings) {
+        DescriptorPayload payload;
+        size_t stride, alignment;
+        switch (binding.descriptorType) {
+        case vk::DescriptorType::eUniformBuffer:
+        case vk::DescriptorType::eStorageBuffer:
+            payload = DescriptorPayload::Buffer;
+            stride = sizeof(vk::DescriptorBufferInfo);
+            alignment = alignof(vk::DescriptorBufferInfo);
+            break;
+        case vk::DescriptorType::eSampler:
+        case vk::DescriptorType::eCombinedImageSampler:
+        case vk::DescriptorType::eSampledImage:
+        case vk::DescriptorType::eStorageImage:
+        case vk::DescriptorType::eInputAttachment:
+            payload = DescriptorPayload::Image;
+            stride = sizeof(vk::DescriptorImageInfo);
+            alignment = alignof(vk::DescriptorImageInfo);
+            break;
+        case vk::DescriptorType::eUniformTexelBuffer:
+        case vk::DescriptorType::eStorageTexelBuffer:
+            payload = DescriptorPayload::Texel;
+            stride = sizeof(vk::BufferView);
+            alignment = alignof(vk::BufferView);
+            break;
+        default:
+            return; // unsupported descriptors retain the existing update path
+        }
+        if (!data.Add(binding.binding, binding.descriptorCount, u32(binding.descriptorType),
+                      payload, stride, alignment)) {
+            return;
+        }
+        entries.push_back({
+            .dstBinding = binding.binding,
+            .dstArrayElement = 0,
+            .descriptorCount = binding.descriptorCount,
+            .descriptorType = binding.descriptorType,
+            .offset = data.slots.back().offset,
+            .stride = stride,
+        });
+    }
+    const vk::DescriptorUpdateTemplateCreateInfo info = {
+        .descriptorUpdateEntryCount = u32(entries.size()),
+        .pDescriptorUpdateEntries = entries.data(),
+        .templateType = vk::DescriptorUpdateTemplateType::ePushDescriptorsKHR,
+        .pipelineBindPoint = IsCompute() ? vk::PipelineBindPoint::eCompute
+                                        : vk::PipelineBindPoint::eGraphics,
+        .pipelineLayout = *pipeline_layout,
+        .set = 0,
+    };
+    auto [result, update] = instance.GetDevice().createDescriptorUpdateTemplateUnique(info);
+    if (result != vk::Result::eSuccess) {
+        LOG_WARNING(Render_Vulkan, "Descriptor template unavailable ({}): keeping descriptor writes",
+                    vk::to_string(result));
+        return;
+    }
+    descriptor_template_data = std::move(data);
+    descriptor_update_template = std::move(update);
+    push_descriptor_template = push;
+}
+
 
 void Pipeline::BindResources(DescriptorWrites& set_writes, u32 count,
                              const Shader::PushData& push_data) const {
@@ -74,7 +195,114 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, u32 count,
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const vk::PipelineLayout layout = *pipeline_layout;
-    scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
+    // Capture these before enqueuing the Vulkan callback. A recycled command buffer handle
+    // is NOT evidence of the same recording when the submission tick/epoch differs.
+    const u64 descriptor_tick = scheduler.CurrentTick();
+    const u64 descriptor_epoch = scheduler.DescriptorStreamEpoch();
+    const unsigned bind_slot = IsCompute() ? 1u : 0u;
+    const std::span<const vk::WriteDescriptorSet> active_writes{set_writes.data(), count};
+    if (descriptor_update_template && count != 0) {
+        // A compact, aligned snapshot replaces WriteDescriptorSet copies and pointer patching.
+        boost::container::small_vector<u64, 256> words;
+        words.resize((descriptor_template_data.bytes + sizeof(u64) - 1) / sizeof(u64));
+        if (descriptor_template_data.Pack(active_writes, std::span<u64>{words.data(), words.size()})) {
+            const auto payload = scheduler.RecordData(std::span<const u64>{words.data(), words.size()});
+            const VkDescriptorUpdateTemplate update = *descriptor_update_template;
+            const auto push = push_descriptor_template;
+            const auto* template_data = &descriptor_template_data;
+            scheduler.Record([layout, stage_flags, push_data, update, push, payload,
+                              descriptor_tick, descriptor_epoch, bind_slot, bind_point,
+                              template_data](vk::CommandBuffer cmdbuf) {
+                // Resource coherency and image barriers were handled on the CPU thread.
+                // This only reduces redundant Vulkan descriptor driver work.
+                cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                bool push_full = true;
+                bool unchanged = false;
+                if (UseDescriptorReplay()) {
+                    auto& memo = ReplayMemo();
+                    const auto& slots = template_data->slots;
+                    if (UseDescriptorDelta() && slots.size() <= 128) {
+                        std::array<ReplayCache::ByteRange, 128> ranges{};
+                        std::array<std::uint8_t, 128> selected{};
+                        for (std::size_t i = 0; i < slots.size(); ++i) {
+                            ranges[i] = {slots[i].offset, slots[i].count * slots[i].stride};
+                        }
+                        const auto decision = memo.Select(
+                            cmdbuf, layout, update, descriptor_tick, descriptor_epoch, bind_slot, payload,
+                            std::span<const ReplayCache::ByteRange>{ranges.data(), slots.size()},
+                            std::span<std::uint8_t>{selected.data(), slots.size()});
+                        if (decision.mode == ReplayCache::Mode::Unchanged) {
+                            push_full = false;
+                            unchanged = true;
+                        } else if (decision.mode == ReplayCache::Mode::Partial) {
+                            // vkCmdPushDescriptorSetKHR updates only the listed bindings,
+                            // preserving the others in this same push-descriptor layout.
+                            std::array<vk::WriteDescriptorSet, 16> changes{};
+                            const auto* bytes =
+                                reinterpret_cast<const std::byte*>(payload.data());
+                            for (std::size_t j = 0; j < decision.changed; ++j) {
+                                const auto& slot = slots[selected[j]];
+                                auto& write = changes[j];
+                                write.dstSet = VK_NULL_HANDLE;
+                                write.dstBinding = slot.binding;
+                                write.dstArrayElement = 0;
+                                write.descriptorCount = slot.count;
+                                write.descriptorType = static_cast<vk::DescriptorType>(slot.type);
+                                const auto* value = bytes + slot.offset;
+                                switch (slot.payload) {
+                                case DescriptorPayload::Buffer:
+                                    write.pBufferInfo =
+                                        reinterpret_cast<const vk::DescriptorBufferInfo*>(value);
+                                    break;
+                                case DescriptorPayload::Image:
+                                    write.pImageInfo =
+                                        reinterpret_cast<const vk::DescriptorImageInfo*>(value);
+                                    break;
+                                case DescriptorPayload::Texel:
+                                    write.pTexelBufferView =
+                                        reinterpret_cast<const vk::BufferView*>(value);
+                                    break;
+                                }
+                            }
+                            cmdbuf.pushDescriptorSetKHR(
+                                bind_point, layout, 0,
+                                std::span<const vk::WriteDescriptorSet>{changes.data(),
+                                                                         decision.changed});
+                            push_full = false;
+                            if (IssBionicPerf::Enabled()) {
+                                IssBionicPerf::descriptor_delta_partial.fetch_add(
+                                    1, std::memory_order_relaxed);
+                                IssBionicPerf::descriptor_delta_bindings.fetch_add(
+                                    decision.changed, std::memory_order_relaxed);
+                            }
+                        }
+                    } else {
+                        unchanged = !memo.NeedsPush(
+                            cmdbuf, layout, update, descriptor_tick, descriptor_epoch, bind_slot, payload);
+                        push_full = !unchanged;
+                    }
+                }
+                if (push_full) {
+                    push(cmdbuf, update, layout, 0, payload.data());
+                } else if (unchanged && IssBionicPerf::Enabled()) {
+                    IssBionicPerf::descriptor_replay_skipped.fetch_add(1,
+                                                                      std::memory_order_relaxed);
+                }
+            });
+            if (IssBionicPerf::Enabled()) {
+                IssBionicPerf::descriptor_template_calls.fetch_add(1, std::memory_order_relaxed);
+                IssBionicPerf::descriptor_template_bytes.fetch_add(descriptor_template_data.bytes,
+                                                                  std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
+    if (IssBionicPerf::Enabled() && count != 0) {
+        IssBionicPerf::descriptor_legacy_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    scheduler.Record([layout, stage_flags, push_data, bind_slot](vk::CommandBuffer cmdbuf) {
+        // A non-template path can modify descriptor state; prevent false template hits.
+        ReplayMemo().Invalidate(bind_slot);
         cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
     });
 
@@ -126,11 +354,10 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, u32 count,
     // writes than this draw's, so drop them before the call (no element is constructed: the
     // vector only grows, see EnsureSetWrites).
     const auto desc_set = desc_heap.Commit(*desc_layout);
-    set_writes.resize(count);
-    for (auto& set_write : set_writes) {
+    for (auto& set_write : std::span{set_writes.data(), count}) {
         set_write.dstSet = desc_set;
     }
-    instance.GetDevice().updateDescriptorSets(set_writes, {});
+    instance.GetDevice().updateDescriptorSets(writes, {});
     scheduler.Record([bind_point, layout, desc_set](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindDescriptorSets(bind_point, layout, 0, desc_set, {});
     });

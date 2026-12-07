@@ -19,6 +19,9 @@
 #include <queue>
 
 #include "tlg_toggles.h"
+#ifdef ISS_ANDROID_BIONIC
+#include "iss_read_cost.h"
+#endif
 #include "common/assert.h"
 #include "common/interval_set.h"
 #include "common/unique_function.h"
@@ -27,6 +30,9 @@
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
+#include "video_core/renderer_vulkan/host_copy_sources.h"
+#include "video_core/renderer_vulkan/vertex_input_state.h"
+#include "video_core/renderer_vulkan/parallel_record_queue.h"
 
 namespace tracy {
 class VkCtxScope;
@@ -59,6 +65,14 @@ struct RenderState {
     u16 height;
     u16 num_layers;
     u16 num_color_attachments;
+
+    // Native Passes ARM64: exact pipeline formats for Vulkan dynamic-rendering
+    // secondary inheritance. Not included in render-state identity unless enabled.
+    std::array<vk::Format, 8> native_color_formats{};
+    vk::Format native_depth_format{vk::Format::eUndefined};
+    vk::Format native_stencil_format{vk::Format::eUndefined};
+    vk::SampleCountFlagBits native_samples{vk::SampleCountFlagBits::e1};
+    u32 native_eligible{0};
 
     bool operator==(const RenderState& other) const noexcept {
         return std::memcmp(this, &other, sizeof(RenderState)) == 0;
@@ -677,6 +691,9 @@ public:
     virtual void OnBeginRendering() = 0;
     /// The rendering scope is about to end.
     virtual void OnEndRendering() = 0;
+    // Observers with active GPU queries cannot inherit those queries in a
+    // secondary command buffer without the Vulkan inheritedQueries feature.
+    virtual bool AllowsSecondaryRendering() const noexcept { return false; }
 };
 
 class Scheduler {
@@ -692,6 +709,16 @@ public:
     /// Sends the current execution context to the GPU
     /// and increments the scheduler timeline semaphore.
     void Flush();
+
+    /// An arena write needs device-to-host visibility at this submission's completion.
+    void RequireHostReadBarrier(
+        vk::PipelineStageFlags2 stage = vk::PipelineStageFlagBits2::eAllCommands,
+        vk::AccessFlags2 access = vk::AccessFlagBits2::eMemoryWrite) {
+        host_read_barrier = true;
+        host_read_src_stages |= stage;
+        host_read_src_access |= access;
+    }
+    void FlushHostReadBarrier();
 
     /// Sends the current execution context to the GPU and waits for it to complete.
     void Finish(std::source_location caller = std::source_location::current());
@@ -713,6 +740,9 @@ public:
 
     /// Ends current rendering scope.
     void EndRendering();
+
+    /// Called before any bindings/dynamic state of the next draw are emitted.
+    void SplitRecordingAtBoundary(const RenderState& next_state);
 
     /// tlg: TLG_FULL_BARRIERS=1 records a full memory barrier around every render pass and
     /// every compute dispatch, to tell a missing barrier from everything else.
@@ -749,13 +779,47 @@ public:
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
         CheckOwner(__builtin_return_address(0));
+        // A raw primary command call cannot execute inside a scope begun with
+        // eContentsSecondaryCommandBuffers. Close the scope before switching
+        // to direct mode, then the next DrawRecord begins another scope.
+        if (native_secondary_enabled && is_rendering) {
+            EndRendering();
+        }
         if (recording_threaded && !direct_mode) {
             SyncRecording();
             direct_mode = true;
             direct_recordings.fetch_add(1, std::memory_order_relaxed);
             TraceDirectRecording(__builtin_return_address(0));
         }
+        // Raw callers may bind a graphics pipeline with static vertex input. Even if
+        // already in direct mode, do not reuse state across an untracked command stream.
+        vertex_input_state.Invalidate();
+        descriptor_stream_epoch.fetch_add(1, std::memory_order_relaxed);
         return current_cmdbuf;
+    }
+
+    /// Changes when untracked raw Vulkan calls may alter descriptor bindings.
+    [[nodiscard]] u64 DescriptorStreamEpoch() const noexcept {
+        return descriptor_stream_epoch.load(std::memory_order_relaxed);
+    }
+
+    /// Records dynamic vertex format only when changed. Buffer addresses remain per draw.
+    void RecordVertexInput(std::span<const vk::VertexInputBindingDescription2EXT> bindings,
+                           std::span<const vk::VertexInputAttributeDescription2EXT> attributes);
+
+    // A host graphics helper (e.g. depth resampling) writes graphics descriptors
+    // and binds its own pipeline outside Rasterizer. Its commands invalidate
+    // both replay caches even if the same primary buffer is still recording.
+    void InvalidateGuestGraphicsBindings() {
+        CheckOwner(__builtin_return_address(0));
+        descriptor_stream_epoch.fetch_add(1, std::memory_order_relaxed);
+        vertex_input_state.Invalidate();
+    }
+
+    /// Call before recording a helper graphics pipeline with static vertex input.
+    void InvalidateVertexInput() {
+        CheckOwner(__builtin_return_address(0));
+        vertex_input_state.Invalidate();
     }
 
     /// TLG_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
@@ -765,6 +829,26 @@ public:
     /// everything it uses (capture by value): it may run later on the recording thread.
     template <typename Func>
     void Record(Func&& func) {
+        // The normal Record() path redirects Vulkan draw/bind state into the
+        // secondary while an eligible dynamic-rendering scope is active.
+        // BeginRendering/EndRendering use RecordPrimary() instead.
+        if (native_secondary_enabled && IsRecordingDeferred()) {
+            const unsigned lane = parallel_lane;
+            RecordPrimary([this, lane, fn = std::forward<Func>(func)](
+                              vk::CommandBuffer primary) mutable {
+                const vk::CommandBuffer active =
+                    native_secondary_scopes[lane].active
+                        ? native_secondary_scopes[lane].buffer
+                        : primary;
+                fn(active);
+            });
+            return;
+        }
+        RecordPrimary(std::forward<Func>(func));
+    }
+
+    template <typename Func>
+    void RecordPrimary(Func&& func) {
         CheckOwner(__builtin_return_address(0));
         if (!recording_threaded || direct_mode) {
             func(current_cmdbuf);
@@ -848,15 +932,22 @@ public:
     /// (it may then rewrite the memory, e.g. UI vertices: flickering) and before the
     /// submission that reads them. Waits for all.
     void WaitHostCopies();
+    static bool HostCopyRangesEnabled();
+    void NoteHostCopySource(u64 address, u64 size);
+    void WaitHostCopiesFor(u64 address, u64 size);
 
     /// Runs `copy` on the recording thread in order with the commands (the thread spins for
     /// work anyway, so small copies cost no wakeup); WaitHostCopies() covers it.
     template <typename Func>
     void RecordHostCopy(Func&& copy) {
-        Record([copy = std::forward<Func>(copy), this,
-                seq = ++host_copies_issued](vk::CommandBuffer) {
-            copy();
-            host_copies_done.store(seq, std::memory_order_release);
+        CheckOwner(__builtin_return_address(0));
+        Record([copy = std::forward<Func>(copy), this, lane = parallel_lane,
+                seq = ++host_copies_issued](vk::CommandBuffer) mutable {
+            AfterRecordingPrefix(lane, [copy = std::move(copy), this, seq] {
+                copy();
+                host_copies_done.store(seq, std::memory_order_release);
+                host_copies_done.notify_all();
+            });
         });
     }
 
@@ -875,6 +966,25 @@ public:
     [[nodiscard]] bool IsRendering() const noexcept {
         return is_rendering;
     }
+    [[nodiscard]] bool IsNativeSecondaryRendering() const noexcept {
+        return native_secondary_current_scope;
+    }
+    [[nodiscard]] bool NativeSecondaryRequested() const noexcept {
+        return native_secondary_enabled;
+    }
+    /// Query this BEFORE moving pipeline/descriptor binding after BeginRendering.
+    /// Ineligible graphics passes must retain the unchanged primary draw order.
+    [[nodiscard]] bool WillUseNativeSecondary(const RenderState& next) const noexcept {
+        if (!native_secondary_enabled) return false;
+        if (is_rendering && render_state == next) return native_secondary_current_scope;
+        if (!recording_threaded || direct_mode || FullBarriers() || !next.native_eligible)
+            return false;
+        if (rendering_observer && !rendering_observer->AllowsSecondaryRendering()) return false;
+        // Keep color-output passes on the working primary Vulkan renderer until
+        // exact inheritance and framebuffer contents pass device validation.
+        if (next.num_color_attachments != 0 && !native_secondary_color_passes) return false;
+        return true;
+    }
 
     /// tlg: see RenderingObserver (one at a time; nullptr removes it).
     void SetRenderingObserver(RenderingObserver* observer) noexcept {
@@ -887,7 +997,10 @@ public:
     }
 
     /// tlg: counts a draw or dispatch recorded since the last submission.
-    void CountWork() noexcept {
+    void CountWork([[maybe_unused]] bool dispatch = false) noexcept {
+#ifdef ISS_ANDROID_BIONIC
+        if (dispatch) dispatches_since_submit.fetch_add(1, std::memory_order_relaxed);
+#endif
         work_since_submit.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -919,6 +1032,13 @@ public:
     }
 
     /// Returns the scheduler timeline semaphore.
+#ifdef ISS_ANDROID_BIONIC
+    int BeginReadbackOp(IssReadCost::ShaderKey key);
+    void EndReadbackOp(int query);
+    void TagReadbackPrior(u64 producer);
+    IssReadCost::FeedbackSubmit feedback_submit;
+    IssReadCost::Submission ReadbackSubmission(u64 tick) { return readback_submissions.Find(tick, work_semaphore.KnownGpuTick()); }
+#endif
     [[nodiscard]] Semaphore* GetWorkSemaphore() noexcept {
         return &work_semaphore;
     }
@@ -974,6 +1094,18 @@ private:
     std::unique_ptr<RecordChunk> AcquireChunk();
 
     void RecorderThread(std::stop_token stoken);
+    void HandOverParallel();
+    void SplitRecording();
+    template <typename Func>
+    void AfterRecordingPrefix(unsigned lane, Func&& task) {
+        if (parallel_recording) {
+            parallel_recording->AfterPrefix(lane, std::forward<Func>(task));
+        } else {
+            task();
+        }
+    }
+    void BeginParallelBatch();
+    std::span<const vk::CommandBuffer> EndRecordingBuffers();
 
     void SubmitExecution(SubmitInfo& info);
 
@@ -982,11 +1114,48 @@ private:
 private:
     const Instance& instance;
     Semaphore work_semaphore;
+#ifdef ISS_ANDROID_BIONIC
+    static constexpr u32 SessionQueryPairs = 16; // more than the eight in-flight submissions
+    static constexpr u32 ProfileOps = 4;
+    struct OpBatch {
+        u64 tick{};
+        u32 ordinal{}, samples{};
+        bool pending_at_fault{};
+        std::array<IssReadCost::ShaderKey, ProfileOps> keys{};
+    };
+    vk::UniqueQueryPool profile_queries;
+    std::array<OpBatch, SessionQueryPairs> profile_batches{};
+    void RotateReadbackQueries();
+    vk::UniqueQueryPool session_queries;
+    u64 timestamp_mask{}, previous_end{};
+    double timestamp_ns{};
+    bool have_previous_end{};
+#endif
     CommandPool command_pool;
+    std::unique_ptr<CommandPool> parallel_pool;
+    struct NativeSecondaryScope {
+        vk::CommandBuffer buffer{};
+        bool active = false;
+    };
+    std::array<NativeSecondaryScope, 2> native_secondary_scopes{};
+    std::array<std::unique_ptr<CommandPool>, 2> native_secondary_pools{};
+    bool native_secondary_enabled = false;
+    bool native_secondary_color_passes = false;
+    bool native_secondary_current_scope = false;
+    std::unique_ptr<ParallelRecordQueue<RecordChunk, vk::CommandBuffer>> parallel_recording;
+    unsigned parallel_lane = 0;
+    size_t parallel_bytes = 0;
+    size_t parallel_target = 256 * 1024;
+    std::array<vk::CommandBuffer, 2> submission_buffers{};
     DynamicState dynamic_state;
+    bool host_read_barrier = false;
+    vk::PipelineStageFlags2 host_read_src_stages{};
+    vk::AccessFlags2 host_read_src_access{};
+    VertexInputState vertex_input_state;
     SubmitFunc on_submit{};
     std::mutex execution_mutex; ///< tlg: this scheduler's SubmitExecution (split submit lock)
     vk::CommandBuffer current_cmdbuf;
+    std::atomic<u64> descriptor_stream_epoch{1};
     std::condition_variable_any event_cv;
     struct PendingOp {
         Common::UniqueFunction<void> callback;
@@ -1023,9 +1192,14 @@ private:
     bool recorder_busy = false;
     std::atomic<size_t> queued_chunks{0}; ///< recorder_queue.size() for lock-free polling
     bool recorder_sleeping = false; ///< waiting on recorder_cv (guarded by recorder_mutex)
+#ifdef ISS_ANDROID_BIONIC
+    IssReadCost::SubmissionHistory readback_submissions;
+    std::atomic<u32> dispatches_since_submit{};
+#endif
     std::atomic<u32> work_since_submit{0}; ///< tlg: CountWork(), reset by each submission
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
     u64 host_copies_issued = 0;
+    HostCopySources host_copy_sources;
     std::atomic<u64> host_copies_done{0};
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
     std::shared_ptr<std::atomic<u64>> deferred_signals_done =

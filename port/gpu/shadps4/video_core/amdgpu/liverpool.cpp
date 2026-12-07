@@ -10,10 +10,12 @@
 #endif
 #include <time.h>
 #include "tlg_copy.h"
+#include "iss_bionic_perf.h"
 #include "tlg_toggles.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
 
+#include "common/rdtsc.h"
 #include "common/assert.h"
 #include "common/backports.h"
 #include "common/debug.h"
@@ -115,6 +117,7 @@ void Liverpool::ProcessCommands() {
 }
 
 void Liverpool::Process(std::stop_token stoken) {
+    IssBionicPerf::RegisterThread(IssBionicPerf::Thread::Command);
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
 #ifndef _WIN32
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
@@ -347,7 +350,8 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(data);
     // Copies deferred to the recording thread, and fences deferred to it (RecorderFences),
     // precede writes the guest sees.
-    rasterizer.WaitHostCopies();
+    rasterizer.WaitHostCopiesFor(write_data->Address<VAddr>(),
+                                 (header->type3.count.Value() - 2) * sizeof(u32));
     rasterizer.WaitDeferredSignals();
     TlgWriteLog::Note(write_data->Address<u64>(), write_data->data,
                      (header->type3.count.Value() - 2) * sizeof(u32), TlgWriteLog::WriteData);
@@ -829,8 +833,19 @@ void ScanDcb(std::span<const u32> dcb, int depth) {
 } // namespace
 
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
-                                           u64 seq) {
+                                           u64 seq
+#ifdef ISS_ANDROID_BIONIC
+                                           , std::optional<TlgIssCameraSet> iss_camera
+#endif
+) {
     FIBER_ENTER(dcb_task_name);
+#ifdef ISS_ANDROID_BIONIC
+    // The coroutine owns this submission-time copy, even when guest CPU work
+    // has advanced before its first resume. Nested IBs inherit the outer copy.
+    if (iss_camera && rasterizer) {
+        rasterizer->SetIssSubmissionCamera(*iss_camera);
+    }
+#endif
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
         seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
@@ -912,6 +927,22 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
 
+                // CUSA00004 AA completion NOP: the FEX hook writes this packet
+                // after the game's AA has completed its colour composite.
+                // Do not infer this point from stencil, transparency or UI draw hashes.
+                if (nop->header.count.Value() >= 5 &&
+                    nop->data_block[0] == 0x49534101u && nop->data_block[1] == 1u) {
+                    const u64 gpu_addr = u64(nop->data_block[2]) |
+                                         (u64(nop->data_block[3]) << 32);
+                    const u32 image_width = nop->data_block[4];
+                    const u32 image_height = nop->data_block[5];
+                    const u64 aa_input_addr = nop->header.count.Value() >= 7
+                        ? u64(nop->data_block[6]) | (u64(nop->data_block[7]) << 32) : 0;
+                    if (rasterizer) {
+                        rasterizer->IssAaOutputMarker(gpu_addr, image_width, image_height, aa_input_addr);
+                    }
+                    break;
+                }
                 switch (nop->data_block[0]) {
                 case PM4CmdNop::PayloadType::PatchedFlip: {
                     // There is no evidence that GPU CP drives flip events by parsing
@@ -1229,6 +1260,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto* dispatch_indirect =
                     reinterpret_cast<const PM4CmdDispatchIndirect*>(header);
                 auto& cs_program = GetCsRegs();
+                cs_program.dispatch_initiator = dispatch_indirect->dispatch_initiator;
                 const auto offset = dispatch_indirect->data_offset;
                 const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
                 if (DebugState.DumpingCurrentReg()) {
@@ -1509,7 +1541,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (cond_exec->command.Value() != 0) {
                     LOG_WARNING(Render, "IT_COND_EXEC used a reserved command");
                 }
-                const auto skip = *cond_exec->Address() == false;
+                const auto* predicate = cond_exec->Address();
+                if (rasterizer) {
+                    rasterizer->PrepareConditionalRead(reinterpret_cast<VAddr>(predicate));
+                }
+                const bool skip = *predicate == 0;
                 if (skip) {
                     dcb = NextPacket(dcb,
                                      header->type3.NumWords() + 1 + cond_exec->exec_count.Value());
@@ -1580,11 +1616,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     // 9.3% on an RTX 4070); on RADV that time hides behind the drains.
     static const bool step_stats = EmulatorSettingsImpl::Flag("TLG_DCB_STATS", false);
     while (!acb.empty()) {
-        const u64 commands_start = step_stats ? __rdtsc() : 0;
+        const u64 commands_start = step_stats ? Common::CycleCounter() : 0;
         ProcessCommands();
         if (step_stats && rasterizer) {
             rasterizer->AddComputeStep(Vulkan::DrawPipe::ReasonCommands,
-                                       __rdtsc() - commands_start);
+                                       Common::CycleCounter() - commands_start);
         }
 
         auto* header = reinterpret_cast<const PM4Header*>(acb.data());
@@ -1636,7 +1672,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             u64 start;
             u64 outer_children;
             StepTimer(Vulkan::Rasterizer* rasterizer_, u32 slot_)
-                : rasterizer{rasterizer_}, slot{slot_}, start{rasterizer_ ? __rdtsc() : 0},
+                : rasterizer{rasterizer_}, slot{slot_}, start{rasterizer_ ? Common::CycleCounter() : 0},
                   outer_children{std::exchange(compute_child_cycles, u64{0})} {}
             ~StepTimer() {
                 if (!rasterizer) {
@@ -1645,7 +1681,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 // A packet that runs nested packets (IndirectBuffer re-enters this loop)
                 // reports its own time only; the nested ones report theirs under their own
                 // opcode, so the steps of a window add up to the queue, not to more.
-                const u64 total = __rdtsc() - start;
+                const u64 total = Common::CycleCounter() - start;
                 rasterizer->AddComputeStep(slot, total - std::min(total, compute_child_cycles));
                 compute_child_cycles = outer_children + total;
             }
@@ -1798,17 +1834,20 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::DispatchDirect: {
             const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
-            if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
-                it != indirect_patches.end()) {
+            auto& cs_program = GetCsRegs();
+            cs_program.dispatch_initiator = dispatch_direct->dispatch_initiator;
+            if (auto it = std::find_if(indirect_patches.rbegin(), indirect_patches.rend(),
+                                       [&](const auto& patch) { return patch.header == header; });
+                it != indirect_patches.rend()) {
                 const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
-                rasterizer->DispatchIndirect(it->indirect_addr, 0, size);
+                if (rasterizer && (cs_program.dispatch_initiator & 1)) {
+                    rasterizer->DispatchIndirect(it->indirect_addr, 0, size);
+                }
                 break;
             }
-            auto& cs_program = GetCsRegs();
             cs_program.dim_x = dispatch_direct->dim_x;
             cs_program.dim_y = dispatch_direct->dim_y;
             cs_program.dim_z = dispatch_direct->dim_z;
-            cs_program.dispatch_initiator = dispatch_direct->dispatch_initiator;
             if (DebugState.DumpingCurrentReg()) {
                 DebugState.PushRegsDumpCompute(base_addr, reinterpret_cast<uintptr_t>(header),
                                                cs_program);
@@ -1826,6 +1865,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* dispatch_indirect =
                 reinterpret_cast<const PM4CmdDispatchIndirectMec*>(header);
             auto& cs_program = GetCsRegs();
+            cs_program.dispatch_initiator = dispatch_indirect->dispatch_initiator;
             const auto ib_address = dispatch_indirect->Address<VAddr>();
             const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
             if (DebugState.DumpingCurrentReg()) {
@@ -1972,6 +2012,13 @@ Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::sp
 
 void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     auto& queue = mapped_queues[GfxQueueId];
+#ifdef ISS_ANDROID_BIONIC
+    // Never select the CPU's live camera later, when these commands execute.
+    // Keep every recent camera owner, before preparation workers can delay
+    // queueing. The G-buffer later validates which one generated this scene.
+    TlgIssCameraSet iss_camera{};
+    tlggpu_iss_camera_read_set(&iss_camera);
+#endif
 
     if (EmulatorSettings.IsCopyGpuBuffers()) {
         std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
@@ -1989,7 +2036,11 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
             seq = gfx_submit_seq++;
             draw_prep->Enqueue(seq, std::move(prep_submission));
         }
-        auto task = ProcessGraphics(dcb, ccb, seq);
+        auto task = ProcessGraphics(dcb, ccb, seq
+#ifdef ISS_ANDROID_BIONIC
+                                    , iss_camera
+#endif
+        );
         queue.submits.emplace(task.handle);
     }
 

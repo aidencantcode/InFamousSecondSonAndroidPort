@@ -97,6 +97,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create compute pipeline layout: {}", vk::to_string(layout_result));
     pipeline_layout = std::move(layout);
+    BuildDescriptorTemplate({bindings.data(), bindings.size()});
     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
 
     // Runs on the compiler threads too: it only uses what stays fixed after construction and

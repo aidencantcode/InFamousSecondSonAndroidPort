@@ -49,6 +49,25 @@ static inline u64 FencedRDTSC() {
 }
 #endif
 
+/// Unfenced cycle counter for cheap profiling counters (the TSC on x86-64, the generic timer's
+/// virtual count on ARM64). Ticks are not comparable across architectures; callers only diff them.
+static inline u64 CycleCounter() {
+#if defined(ARCH_X86_64) && defined(_MSC_VER)
+    return __rdtsc();
+#elif defined(ARCH_X86_64)
+    u64 eax;
+    u64 edx;
+    asm volatile("rdtsc" : "=a"(eax), "=d"(edx));
+    return (edx << 32) | eax;
+#elif defined(ARCH_ARM64)
+    u64 ret;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(ret));
+    return ret;
+#else
+#error "Missing CycleCounter() implementation for target CPU architecture."
+#endif
+}
+
 u64 EstimateRDTSCFrequency();
 
 } // namespace Common

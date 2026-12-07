@@ -508,6 +508,10 @@ private:
     u64 total_used_memory = 0;
     u64 gc_evictions = 0, gc_downloads = 0; ///< tlg: pressure report
     std::chrono::steady_clock::time_point gc_report_time{};
+    std::chrono::steady_clock::time_point next_image_gc{};
+    u64 last_image_gc_usage = 0;
+    unsigned image_gc_interval_ms = 33;
+    bool last_image_gc_evicted = false;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
@@ -530,7 +534,11 @@ private:
     /// it evicts and waits for the GPU once, instead of once per image (GarbageCollectImages).
     const bool gc_batch_downloads = [] {
         const char* value = std::getenv("TLG_GC_BATCH_DOWNLOAD");
+#ifdef ISS_ANDROID_BIONIC
+        return !value || value[0] != '0'; /* Android: on by default (one GPU wait per collection) */
+#else
         return value && value[0] == '1';
+#endif
     }();
     /// tlg: TLG_STALE_READBACK=1 (needs deferred readbacks). A pending copy only blocks CPU
     /// writes: CPU reads see the version the GPU published last (one frame late) instead of
@@ -584,6 +592,7 @@ private:
     ReadbackQueue<Vulkan::StagingBufferRef> pending_readbacks;
     std::mutex readback_mutex;
     std::atomic<bool> has_pending_readbacks{false};
+    std::atomic<bool> has_download_images{false};
     u64 readbacks_queued = 0, readbacks_completed = 0, readbacks_waited = 0;
     u64 readbacks_canceled = 0, readbacks_peak_bytes = 0;
     std::chrono::steady_clock::time_point readback_report = std::chrono::steady_clock::now();

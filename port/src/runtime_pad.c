@@ -40,6 +40,8 @@ void runtime_pad_pause_attach(const unsigned char *image,size_t size,int first_l
 #include "iss_bench_seed.h"
 #include "iss_bench_density.h"
 #include "iss_bench_actions.h"
+#include "dpad_swipe.h"
+#include "iss_menu_state.h"
 #include <sys/stat.h>
 
 #define ERR_INVALID_ARG ((int32_t)0x80920001)
@@ -96,6 +98,13 @@ static uint8_t connected_count;
 static int pad_thread=-1; /* 1: the pad thread reads the controller (see PadSnap), 0: the caller */
 
 static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000u+(uint64_t)t.tv_nsec/1000u; }
+/* The Android PadBridge writes this same state file without relying on /dev/input. */
+static int android_pad_enabled(void) {
+    static int initialized, enabled;
+    if (!initialized) { const char *v=getenv("ISS_ANDROID_INPUT"); enabled=v && v[0]=='1'; initialized=1; }
+    return enabled;
+}
+
 /* TLG_STICK_DEADZONE (0..0.5, default 0.10): stick values inside it read as centered, the rest
  * is rescaled, so worn sticks (drift) don't move the character or camera. */
 static float stick_deadzone(void) {
@@ -164,12 +173,14 @@ static int play_two_finger(PadData *d) {
     if (held && (!two.active || two.released)) { two.active=1; two.pressed=now; two.released=0; click.side=-1; }
     else if (!held && two.active && !two.released) two.released=now;
     if (!two.active) return 0;
-    if (two.released && now-two.released>=CLICK_TAIL_US) { two.active=0; return 0; }
+    const uint64_t down=two.pressed+CLICK_LEAD_US;
+    const uint64_t up=!two.released ? UINT64_MAX : (two.released>down+CLICK_HOLD_US ? two.released : down+CLICK_HOLD_US);
+    if (now>=up && now-up>=CLICK_TAIL_US) { two.active=0; return 0; }
     d->buttons&=~(uint32_t)(CLICK_LEFT|CLICK_RIGHT|BTN_R1);
     d->touch_count=0;
     d->touches[d->touch_count]=(PadTouch){.x=120,.y=471,.id=20}; ++d->touch_count;
     d->touches[d->touch_count]=(PadTouch){.x=1800,.y=471,.id=21}; ++d->touch_count;
-    if (!two.released && now>=two.pressed+CLICK_LEAD_US) d->buttons|=BTN_TOUCHPAD;
+    if (now>=down && now<up) d->buttons|=BTN_TOUCHPAD;
     return 1;
 }
 
@@ -479,6 +490,10 @@ regular_button_binding: ;
  * TLG_MOTION=off disables real sensors (simulation still works). */
 static int injected_motion; /* TLG_PAD_FILE tokens: 1 tilt_right (T), 2 tilt_left (G), 4 shake (Y) */
 static int mouse_shaking;   /* sample_mouse: the mouse is wiggled while the can is held (mouse_shake.h) */
+static int android_menu_mode;
+static int android_menu_automatic;
+static const uint32_t *game_menu_counter;
+void runtime_pad_menu_counter(const uint32_t *counter){game_menu_counter=counter;}
 typedef struct { float w, x, y, z; } Quat;
 /* ref: the real sensors' reference orientation, set by scePadResetOrientation (reset). */
 static struct { Quat q, ref; float roll, pitch, yaw, aim_pitch, gravity[3]; uint64_t last_us; int sensors, warned, mode, toggle_held, boosting, reset; } motion={{1,0,0,0},{1,0,0,0},0,0,0,0,{0,0,0},0,-1,0,0,0,0,0};
@@ -703,11 +718,31 @@ static bool snap_button(const PadSnap *g, int button) {
     return button>=0 && button<SDL_GAMEPAD_BUTTON_COUNT && g->button[button];
 }
 
+
+static struct { uint32_t buttons; int stick[4], trigger[2]; int sensor_mode,mobile_controls; } injected={0,{-1,-1,-1,-1},{-1,-1},-1,0};
+static int android_spray_stick_pair(const int axes[4], int mobile) {
+    if(mobile) return 2; /* no left movement fallback, even when the right stick is idle */
+    return ((axes[2]>=0 && abs(axes[2]-128)>13) ||
+            (axes[3]>=0 && abs(axes[3]-128)>13)) ? 2 : 0;
+}
+
+/* Mobile drags already encode speed. Do not apply the physical stick's 15% dead
+ * zone and quadratic acceleration a second time to a precision touch gesture. */
+static float android_spray_curve(float v, int mobile) {
+    if(!mobile) return aim_curve(v);
+    const float dead=0.03f,a=fabsf(v);
+    if(a<=dead) return 0.f;
+    const float t=fminf((a-dead)/(1.f-dead),1.f);
+    return v<0 ? -t : t;
+}
+
 static void sample_motion(PadData *d, const PadSnap *g, const bool *k) {
     const uint64_t now=now_us();
     float dt=motion.last_us ? (float)(now-motion.last_us)*1e-6f : 0.f;
     if (dt>0.1f) dt=0.1f;
     motion.last_us=now;
+    // Menu navigation must never become a can shake or simulated camera motion.
+    if(android_pad_enabled() && android_menu_mode){motion.toggle_held=0;return;}
     /* Real sensors (enabled by capture_gamepad). */
     float gyro[3]={0,0,0}, accel[3]={0,0,0};
     int real=0;
@@ -769,6 +804,44 @@ static void sample_motion(PadData *d, const PadSnap *g, const bool *k) {
             d->left_x=d->left_y=128;
             d->right_x=d->right_y=128;
             simulated=1;
+        }
+    }
+    /* Android controller/overlay events arrive via TLG_PAD_FILE rather than SDL's
+     * joystick subsystem; keep the upstream inFAMOUS graffiti controls intact. */
+    if (android_pad_enabled()) {
+        /* Only Android virtual graffiti aiming: physical controllers,
+         * standard sticks/buttons and all other control paths unchanged. */
+        static float spray_axis_x=0.f, spray_axis_y=0.f;
+        const int sticks=(injected.buttons&(BTN_L3|BTN_R3))==(BTN_L3|BTN_R3);
+        if (sticks && !motion.toggle_held) {
+            motion.mode=!motion.mode;
+            printf("Runtime: Android graffiti sensor mode %s\n",motion.mode ? "on" : "off");
+            if (motion.mode) tlggpu_graffiti_guide(0);
+        }
+        motion.toggle_held=sticks;
+        if(injected.sensor_mode>=0) motion.mode=injected.sensor_mode;
+        if (motion.mode) {
+            roll=1.5708f; simulated=1;
+            if (injected.buttons&BTN_CROSS) shake=1;
+            float sx=0.f, sy=0.f;
+            /* Mobile: aim only with the right input. Classic retains its stick fallback. */
+            const int pair=android_spray_stick_pair(injected.stick,injected.mobile_controls);
+            if (injected.stick[pair]>=0) sx=((float)injected.stick[pair]-128.f)/127.f;
+            if (injected.stick[pair+1]>=0) sy=((float)injected.stick[pair+1]-128.f)/127.f;
+            /* Stabilize virtual spray without the old slow small-stick response.
+             * A bounded step still prevents jumps after slow frames. */
+            const float spray_dt=fminf(dt,0.050f);
+            const float smoothing=injected.mobile_controls?35.f:25.f;
+            const float alpha=spray_dt>0 ? 1.f-expf(-spray_dt*smoothing) : 0.f;
+            spray_axis_x+=(android_spray_curve(sx,injected.mobile_controls)-spray_axis_x)*alpha;
+            spray_axis_y+=(android_spray_curve(sy,injected.mobile_controls)-spray_axis_y)*alpha;
+            const float speed=(injected.mobile_controls?1.5f:0.85f)*tlggpu_sensor_aim_scale();
+            motion.yaw-=spray_axis_x*speed*spray_dt;
+            motion.aim_pitch-=spray_axis_y*speed*spray_dt;
+            motion.yaw=fminf(fmaxf(motion.yaw,-1.20f),1.20f);
+            motion.aim_pitch=fminf(fmaxf(motion.aim_pitch,-1.00f),1.00f);
+        } else {
+            spray_axis_x=spray_axis_y=0.f;
         }
     }
     if (real && !simulated) {
@@ -1220,9 +1293,13 @@ static void sample_host(PadData *d) {
  * touchpad is the left side; lx= ly= rx= ry= (0..255) override the sticks; tilt_right, tilt_left
  * and shake drive the simulated motion sensor (see sample_motion). An empty file
  * releases everything. */
-static struct { uint32_t buttons; int stick[4]; } injected={0,{-1,-1,-1,-1}};
+
+/* Forward declaration: sample_motion reads the Android-injected pad state. */
 static int replay_armed;      /* 1 while a TLG_PAD_REPLAY recording plays, 2 once it ended */
 static uint64_t replay_start; /* 0: (re)start at the next sample */
+static int android_dpad_swipe;
+static IssDpadSwipe android_swipe;
+static struct { int down,x,y,id; } android_finger;
 static void read_inject(void) {
     static const char *path; static int checked; static uint64_t last_check; static struct timespec mtime;
     if (!checked) { path=getenv("TLG_PAD_FILE"); checked=1; }
@@ -1243,21 +1320,39 @@ static void read_inject(void) {
     FILE *f=fopen(path,"r");
     if (!f) return;
     static const char *sticks[]={"lx=","ly=","rx=","ry="};
-    injected.buttons=0;
+    static const char *triggers[]={"l2=","r2="};
+    injected.buttons=0; android_dpad_swipe=0; android_menu_mode=0; android_menu_automatic=0;
+    android_finger.down=0; android_finger.x=960; android_finger.y=471; android_finger.id=0;
     injected_motion=0;
+    injected.sensor_mode=-1;injected.mobile_controls=0;
     for (int i=0;i<4;++i) injected.stick[i]=-1;
+    for (int i=0;i<2;++i) injected.trigger[i]=-1;
     char token[64];
     while (fscanf(f,"%63s",token)==1) {
         if (!strcmp(token,"replay") && replay_armed!=1) { replay_armed=1; replay_start=0; } /* TLG_PAD_REPLAY */
         for (size_t i=0;i<sizeof(ps_names)/sizeof(*ps_names);++i) if (!strcmp(token,ps_names[i].name)) injected.buttons|=ps_names[i].ps;
+        if (!strcmp(token,"touchpad_both")) injected.buttons|=CLICK_LEFT|CLICK_RIGHT;
+        if (!strcmp(token,"dpad_swipe=1")) android_dpad_swipe=1;
+        if (!strcmp(token,"input_mobile=1")) injected.mobile_controls=1;
+        if (!strcmp(token,"sensor_mode=1")) injected.sensor_mode=1;
+        if (!strcmp(token,"sensor_mode=0")) injected.sensor_mode=0;
+        if (!strcmp(token,"input_menu=1")) android_menu_mode=1;
+        if (!strcmp(token,"input_auto=1")) android_menu_automatic=1;
+        if (!strcmp(token,"finger=1")) android_finger.down=1;
+        if (!strncmp(token,"tx=",3)) {int v=atoi(token+3);android_finger.x=v<0?0:v>1919?1919:v;}
+        if (!strncmp(token,"ty=",3)) {int v=atoi(token+3);android_finger.y=v<0?0:v>942?942:v;}
+        if (!strncmp(token,"tid=",4)) android_finger.id=atoi(token+4)&127;
         if (!strcmp(token,"tilt_right")) injected_motion|=1;
         if (!strcmp(token,"tilt_left")) injected_motion|=2;
         if (!strcmp(token,"shake")) injected_motion|=4;
         for (int i=0;i<4;++i) if (!strncmp(token,sticks[i],3)) { int v=atoi(token+3); injected.stick[i]=v<0 ? 0 : v>255 ? 255 : v; }
+        for (int i=0;i<2;++i) if (!strncmp(token,triggers[i],3)) { int v=atoi(token+3); injected.trigger[i]=v<0 ? 0 : v>255 ? 255 : v; }
     }
     fclose(f);
-    printf("Runtime: pad file: buttons 0x%x sticks %d %d %d %d\n",injected.buttons,
-           injected.stick[0],injected.stick[1],injected.stick[2],injected.stick[3]);
+    /* Avoid flooding stdout with every 8 ms joystick update from Android. */
+    if (!android_pad_enabled() && !(getenv("TLG_PAD_QUIET") && strcmp(getenv("TLG_PAD_QUIET"),"1")==0))
+        printf("Runtime: pad file: buttons 0x%x sticks %d %d %d %d\n",injected.buttons,
+               injected.stick[0],injected.stick[1],injected.stick[2],injected.stick[3]);
 }
 /* TLG_PAD_RECORD=<file>: F9 starts and stops recording the pad state (gamepad or keyboard) with
  * the time since F9; TLG_PAD_REPLAY=<file> plays such a recording back, started by the token
@@ -1540,18 +1635,53 @@ static void power_switch_input(PadData *d){
     if(wheel.request>=0&&(status.unlocked_mask&(1<<wheel.request)))runtime_power_wheel_request(wheel.request);
 }
 static void sample(PadData *d) {
+    /* Read before sample_host so the injected motion reaches the same frame. */
+    read_inject();
+    // Sample even when the Android state file has not changed: closing through
+    // a menu item must restore gameplay controls without another Start press.
+    if(android_menu_automatic){int mode=iss_menu_read(game_menu_counter);if(mode>=0)android_menu_mode=mode;}
     sample_host(d);
     power_switch_input(d);
     if (tlggpu_overlay_captures_input()) { hold_after_capture=1; click.side=-1; number_touches(d); return; }
     record_sample(d); /* the click sources as they are: a replay plays them again */
-    read_inject();
     replay_sample(d);
     d->buttons|=injected.buttons;
     if (injected.buttons & BTN_L2) d->l2=255;
     if (injected.buttons & BTN_R2) d->r2=255;
     uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
     for (int i=0;i<4;++i) if (injected.stick[i]>=0) *axes[i]=(uint8_t)injected.stick[i];
-    if (!play_two_finger(d)) play_click(d);
+    if (injected.trigger[0]>=0) { d->l2=(uint8_t)injected.trigger[0]; if (d->l2>30) d->buttons|=BTN_L2; }
+    if (injected.trigger[1]>=0) { d->r2=(uint8_t)injected.trigger[1]; if (d->r2>30) d->buttons|=BTN_R2; }
+    if (android_pad_enabled()) {
+        if ((injected.buttons&(BTN_L3|BTN_R3))==(BTN_L3|BTN_R3)) d->buttons &= ~(uint32_t)(BTN_L3|BTN_R3);
+        if (motion.mode && !android_menu_mode) {
+            d->buttons &= ~(uint32_t)BTN_CROSS;
+            d->left_x=d->left_y=d->right_x=d->right_y=128;
+        }
+    }
+    int dpad_touch_active=0;
+    if(android_pad_enabled()) {
+        const unsigned directions=android_dpad_swipe && !android_menu_mode && !android_finger.down ?
+            ((d->buttons&BTN_UP)?1:0)|((d->buttons&BTN_DOWN)?2:0)|
+            ((d->buttons&BTN_LEFT)?4:0)|((d->buttons&BTN_RIGHT)?8:0) : 0;
+        const int contact=iss_dpad_swipe_step(&android_swipe,directions,now_us());
+        if(directions) {
+            // The lift between repeated strokes must not leak ordinary D-pad buttons.
+            dpad_touch_active=1;
+            click.side=-1;two.active=0;
+            d->buttons &= ~(uint32_t)(BTN_UP|BTN_DOWN|BTN_LEFT|BTN_RIGHT|CLICK_LEFT|CLICK_RIGHT|BTN_TOUCHPAD);
+            d->touch_count=contact?1:0;
+            if(contact)d->touches[0]=(PadTouch){.x=(uint16_t)android_swipe.x,.y=(uint16_t)android_swipe.y,.id=android_swipe.id};
+        }
+    }
+    if(android_pad_enabled() && !android_menu_mode && android_finger.down) {
+        // Direct screen contact wins over emulated click tails and D-pad strokes.
+        click.side=-1;two.active=0;dpad_touch_active=1;
+        d->buttons &= ~(uint32_t)(CLICK_LEFT|CLICK_RIGHT|BTN_TOUCHPAD);
+        d->touch_count=1;
+        d->touches[0]=(PadTouch){.x=(uint16_t)android_finger.x,.y=(uint16_t)android_finger.y,.id=(uint8_t)android_finger.id};
+    }
+    if (!dpad_touch_active && !play_two_finger(d)) play_click(d);
     if (hold_after_capture) {
         if (d->buttons) d->buttons=0;
         else hold_after_capture=0;

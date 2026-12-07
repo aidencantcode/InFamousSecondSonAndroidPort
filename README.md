@@ -1,4 +1,4 @@
-<p align="center"><img src="port/packaging/icon/infamous-icon-1024.png" width="160" alt=""></p>
+# inFAMOUS Second Son — Daedalus Android Bionic v0.1
 
 <h1 align="center">inFAMOUS Second Son — native PC port</h1>
 
@@ -16,7 +16,11 @@
 
 <p align="center"><a href="https://github.com/sponsors/HayatoG"><img src="https://img.shields.io/badge/Sponsor-HayatoG-ea4aaa?logo=githubsponsors&logoColor=white" alt="Sponsor HayatoG on GitHub"></a></p>
 
-<p align="center"><a href="https://github.com/HayatoG/iss_pc/actions/workflows/build.yml"><img src="https://github.com/HayatoG/iss_pc/actions/workflows/build.yml/badge.svg" alt="Build"></a></p>
+- [Downloads and source](https://github.com/erickmendes22/iss_android)
+- [Releases](https://github.com/erickmendes22/iss_android/releases)
+- [Build 71 artifacts](https://github.com/erickmendes22/iss_android/actions/runs/39456999142)
+- [Daedalus Emulator on YouTube](https://www.youtube.com/@daedalusemulator)
+- [Turnip driver releases](https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases)
 
 <p align="center">
   <a href="https://trendshift.io/repositories/307125?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-307125" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/307125/daily?language=C%2B%2B" alt="HayatoG/iss_pc | Trendshift (daily)" width="250" height="55"></a>

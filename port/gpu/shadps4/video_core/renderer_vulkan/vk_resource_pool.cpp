@@ -16,7 +16,9 @@ ResourcePool::ResourcePool(Semaphore* work_semaphore_, std::size_t grow_step_)
 
 std::size_t ResourcePool::CommitResource() {
     u64 gpu_tick = work_semaphore->KnownGpuTick();
-    const auto search = [this, gpu_tick](std::size_t begin,
+    // The refreshed GPU tick must be observed by both searches. Capturing it by value
+    // kept searching with the pre-refresh tick and grew pools whose resources were already free.
+    const auto search = [this, &gpu_tick](std::size_t begin,
                                          std::size_t end) -> std::optional<std::size_t> {
         for (std::size_t iterator = begin; iterator < end; ++iterator) {
             if (gpu_tick >= ticks[iterator]) {
@@ -26,25 +28,22 @@ std::size_t ResourcePool::CommitResource() {
         }
         return std::nullopt;
     };
+    const auto search_all = [&] {
+        auto found = search(hint_iterator, ticks.size());
+        return found ? found : search(0, hint_iterator);
+    };
 
-    // Try to find a free resource from the hinted position to the end.
-    auto found = search(hint_iterator, ticks.size());
-    if (!found) {
-        // Refresh semaphore to query updated results
+    // Search both sides of the hint with the known tick before querying the driver.
+    auto found = search_all();
+    if (!found && !ticks.empty()) {
         work_semaphore->Refresh();
         gpu_tick = work_semaphore->KnownGpuTick();
-        found = search(hint_iterator, ticks.size());
+        found = search_all();
     }
     if (!found) {
-        // Search from beginning to the hinted position.
-        found = search(0, hint_iterator);
-        if (!found) {
-            // Both searches failed, the pool is full; handle it.
-            const std::size_t free_resource = ManageOverflow();
-
-            ticks[free_resource] = work_semaphore->CurrentTick();
-            found = free_resource;
-        }
+        const std::size_t free_resource = ManageOverflow();
+        ticks[free_resource] = work_semaphore->CurrentTick();
+        found = free_resource;
     }
 
     // Free iterator is hinted to the resource after the one that's been commited.
@@ -59,10 +58,17 @@ std::size_t ResourcePool::ManageOverflow() {
     return old_capacity;
 }
 
+#ifdef ISS_ANDROID_BIONIC
+// Eight submissions plus the command buffer being recorded must fit without a pool-miss
+// timeline query halfway through the batch. Grow in the same units if the GPU falls behind.
+constexpr std::size_t COMMAND_BUFFER_POOL_SIZE = 16;
+#else
 constexpr std::size_t COMMAND_BUFFER_POOL_SIZE = 4;
+#endif
 
-CommandPool::CommandPool(const Instance& instance, Semaphore* work_semaphore)
-    : ResourcePool{work_semaphore, COMMAND_BUFFER_POOL_SIZE}, instance{instance} {
+CommandPool::CommandPool(const Instance& instance, Semaphore* work_semaphore,
+                         vk::CommandBufferLevel level_)
+    : ResourcePool{work_semaphore, COMMAND_BUFFER_POOL_SIZE}, instance{instance}, level{level_} {
     const vk::CommandPoolCreateInfo pool_create_info = {
         .flags = vk::CommandPoolCreateFlagBits::eTransient |
                  vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
@@ -83,7 +89,7 @@ void CommandPool::Allocate(std::size_t begin, std::size_t end) {
 
     const vk::CommandBufferAllocateInfo buffer_alloc_info = {
         .commandPool = *cmd_pool,
-        .level = vk::CommandBufferLevel::ePrimary,
+        .level = level,
         .commandBufferCount = COMMAND_BUFFER_POOL_SIZE,
     };
 
@@ -153,6 +159,11 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
                    result == vk::Result::eErrorFragmentedPool,
                "Unexpected error during descriptor set allocation: {}", vk::to_string(result));
     pending_pools.emplace_back(curr_pool, work_semaphore->CurrentTick());
+    // Relaxed readbacks perform fewer timeline refreshes. Refresh only on pool exhaustion,
+    // before deciding that a completed descriptor pool must be replaced by a new allocation.
+    if (!work_semaphore->IsFree(pending_pools.front().second)) {
+        work_semaphore->Refresh();
+    }
     if (const auto [pool, tick] = pending_pools.front(); work_semaphore->IsFree(tick)) {
         curr_pool = pool;
         pending_pools.pop_front();
