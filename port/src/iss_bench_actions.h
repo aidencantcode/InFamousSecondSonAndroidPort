@@ -31,6 +31,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__x86_64__)
+/* The benchmark actions call game functions natively with SSE arguments: x86-64 hosts only. */
+static inline void iss_bench_actions_tick(unsigned char *image, uint32_t ms) { (void)image; (void)ms; }
+#else
 #include <xmmintrin.h>
 #include "iss_bench_navmesh.h"
 
@@ -1091,4 +1095,5 @@ arrived:
     }
     ++iss_action_next;
 }
+#endif /* __x86_64__ */
 #endif

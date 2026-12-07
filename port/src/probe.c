@@ -1381,7 +1381,9 @@ int iss_temporal_get_frame(uint32_t seq, IssTemporalFrame *out) { return iss_tem
 #include "iss_energy_watch.h"
 #include "iss_tod_watch.h"
 #include "iss_camera_scan.h"
+#ifdef GUEST_CPU_NATIVE /* the benchmark camera calls game functions natively (SSE arguments) */
 #include "iss_bench_camera.h"
+#endif
 #include "iss_bench_density.h"
 #include "iss_hud_corners.h"
 static void install_iss_hud_corners(const char *app0,Segment *segments,uint64_t count,uint64_t size){
@@ -1776,6 +1778,7 @@ static void install_iss_mouse_aim(const char *app0,Segment *segments,uint64_t co
     puts("Direct mouse: guarded US 1.07 angle input enabled; Controls sensitivity/invert apply; controller unchanged");
 }
 
+#ifdef GUEST_CPU_NATIVE
 /* Benchmark camera on rails (iss_bench_camera.h): only with ISS_BENCH_CAMERA or
  * ISS_BENCH_CAMERA_RECORD; the game is unchanged otherwise. */
 static void install_iss_bench_camera(const char *app0, Segment *segments, uint64_t count, uint64_t size) {
@@ -1818,6 +1821,7 @@ static void install_iss_bench_camera(const char *app0, Segment *segments, uint64
     printf("Benchmark camera: on (%u path points, %u scenes, %.1f s%s)\n", iss_bench_key_count,
            iss_bench_scene_count, iss_bench_duration_ms() / 1000.0, iss_bench_record ? ", recording" : "");
 }
+#endif
 
 static void report_iss_pitch(void) {
     printf("Camera pitch safeguard: calls=%" PRIu64 " changes=%" PRIu64
