@@ -875,8 +875,7 @@ static void sample_motion(PadData *d, const PadSnap *g, const bool *k) {
             if (step.shake) { shake=1; simulated=1; }
             static int last_side=2;
             if (step.side!=last_side) {
-                if (last_side!=2) printf("Runtime: phone motion: can %s (roll %.0f deg)
-",
+                if (last_side!=2) printf("Runtime: phone motion: can %s (roll %.0f deg)\n",
                                          step.side ? (step.side>0 ? "on its right side" : "on its left side") : "put down",step.roll_deg);
                 last_side=step.side;
             }
