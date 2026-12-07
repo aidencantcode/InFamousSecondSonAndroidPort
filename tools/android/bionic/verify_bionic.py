@@ -23,6 +23,10 @@ def main():
     # Optional frame generation library (not built by this port's CI).
     if (args.root / "lib/libbloodframe.so").is_file():
         required.append(args.root / "lib/libbloodframe.so")
+    # Native AOT build: the AOT CPU's shim, the FEX fallback engine and the recompiler.
+    for optional in ("lib/libbbcpu.so", "lib/fex/libisscpu.so", "aot/bin/bb-recomp"):
+        if (args.root / optional).is_file():
+            required.append(args.root / optional)
     if args.complete:
         required += [
             args.root / "python/bin/python3.13",

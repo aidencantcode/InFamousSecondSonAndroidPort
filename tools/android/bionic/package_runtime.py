@@ -25,7 +25,7 @@ def main():
         runtime = base / "arm64"
         for kind, names in {
             "bin": ("iss-probe", "kgsl-chip-id", "orbis-pkg-util"),
-            "lib": ("libisscpu.so", "libtlggpu.so", "libc++_shared.so", "libbloodframe.so"),
+            "lib": ("libisscpu.so", "libtlggpu.so", "libc++_shared.so", "libbloodframe.so", "libbbcpu.so"),
         }.items():
             directory = runtime / kind
             directory.mkdir(parents=True)
@@ -33,12 +33,21 @@ def main():
                 origin = SRC / kind / name
                 # Bloodframe (optional frame generation, dlopen'd only when enabled) is not built
                 # by this port's CI: its dxbc dependency is no longer public.
-                if name == "libbloodframe.so" and not origin.is_file():
+                # libbbcpu.so exists only in native AOT builds (tools/android/aot).
+                if name in ("libbloodframe.so", "libbbcpu.so") and not origin.is_file():
                     continue
                 if not origin.is_file() or not origin.stat().st_size:
                     raise RuntimeError(f"Missing Bionic binary: {origin}")
                 shutil.copy2(origin, directory / name)
         shutil.copytree(SRC / "drivers", runtime / "drivers")
+        # Native ARM64 AOT build: libisscpu.so above is the AOT CPU; FEX's is kept in lib/fex/ as
+        # the fallback engine (ISS_CPU_ENGINE=fex), and aot/ holds the recompiler, its helper
+        # bundle and the pinned profile (tools/android/aot/stage_compiler.py).
+        if (SRC / "lib/fex/libisscpu.so").is_file():
+            (runtime / "lib/fex").mkdir()
+            shutil.copy2(SRC / "lib/fex/libisscpu.so", runtime / "lib/fex/libisscpu.so")
+        if (SRC / "aot/profile.json").is_file():
+            shutil.copytree(SRC / "aot", runtime / "aot")
         python = runtime / "python"
         (python / "bin").mkdir(parents=True)
         shutil.copy2(SRC / "python/bin/python3.13", python / "bin/python3.13")

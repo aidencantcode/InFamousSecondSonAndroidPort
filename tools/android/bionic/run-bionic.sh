@@ -9,6 +9,11 @@ probe="$runtime/bin/iss-probe"
 export HOME="$files/home/iss" TMPDIR="$base/tmp" XDG_RUNTIME_DIR="$base/tmp"
 export PATH=/system/bin
 export LD_LIBRARY_PATH="$runtime/lib:$runtime/python/lib"
+# Native AOT builds ship the AOT CPU as lib/libisscpu.so and FEX in lib/fex/: ISS_CPU_ENGINE=fex
+# (launcher: Settings > Renderer > "Use FEX") puts FEX first for the game loader.
+if [ "${ISS_CPU_ENGINE:-aot}" = fex ] && [ -s "$runtime/lib/fex/libisscpu.so" ]; then
+ export LD_LIBRARY_PATH="$runtime/lib/fex:$LD_LIBRARY_PATH"
+fi
 export PYTHONHOME="$runtime/python" PYTHONPATH="$base/scripts" PYTHONUTF8=1
 export FEX_APP_CONFIG_LOCATION="$HOME/.fex-emu/" FEX_APP_DATA_LOCATION="$HOME/.fex-emu/"
 export FEX_APP_CACHE_LOCATION="$HOME/.cache/fex-emu"

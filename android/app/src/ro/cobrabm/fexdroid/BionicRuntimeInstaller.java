@@ -6,7 +6,8 @@ import java.nio.file.Files;
 import java.security.MessageDigest;
 final class BionicRuntimeInstaller {
  /** True when the runtime ships the native ARM64 AOT recompiler; otherwise the game runs on FEX. */
- static boolean nativeAot(Context c){return new File(c.getFilesDir(),"issport/arm64/aot/profile.json").isFile();}
+ static boolean nativeAot(Context c){return new File(c.getFilesDir(),"issport/arm64/aot/profile.json").isFile()
+   &&!c.getSharedPreferences("iss",0).getBoolean(BionicRendererSettings.PREF_FEX,false);}
  static synchronized void install(Context c)throws Exception{
   File root=c.getFilesDir(),marker=new File(root,"runtime-bionic.sha256");String expected;try(InputStream in=c.getAssets().open("runtime.sha256")){expected=new String(read(in),StandardCharsets.UTF_8).trim();}
   if(marker.isFile()&&new String(Files.readAllBytes(marker.toPath()),StandardCharsets.UTF_8).trim().equals(expected)&&complete(root))return;

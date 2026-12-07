@@ -132,7 +132,9 @@ def main():
         subprocess.run([*command, str(name), *map(str, arguments)], check=True, env=env)
         print(f"ISS preparation complete: {script}", flush=True)
 
-    native_aot = bionic and (root / "aot/profile.json").is_file()
+    # ISS_CPU_ENGINE=fex: the FEX fallback of a native AOT build (run-bionic.sh loads lib/fex).
+    native_aot = (bionic and (root / "aot/profile.json").is_file()
+                  and env.get("ISS_CPU_ENGINE", "aot") != "fex")
     if env.get("ISS_AOT_MODE"):
         if not native_aot:
             raise RuntimeError("Native AOT profile is missing")

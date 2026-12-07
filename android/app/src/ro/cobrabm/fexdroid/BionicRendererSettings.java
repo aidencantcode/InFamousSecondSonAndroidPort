@@ -10,6 +10,8 @@ import java.util.Map;
 
 /** Reversible renderer changes, read only when a fresh game process starts. */
 final class BionicRendererSettings {
+ /** Run the game on FEX instead of the native ARM64 AOT CPU (when the runtime has both). */
+ static final String PREF_FEX="cpu_engine_fex";
  static void environment(SharedPreferences p,Map<String,String> env){
   // The UI label "Precise 2" intentionally executes the Hybrid V6 path.
   // Never select real Readbacks=2; treat older Precise preferences as Hybrid.
@@ -42,6 +44,7 @@ final class BionicRendererSettings {
   env.put("ISS_NATIVE_PASSES_ARM64_COLOR_PASSES","0");
   // FEX persistent code cache: blocks compiled in earlier runs are loaded instead of re-JITed.
   env.put("ISS_FEX_DISK_CACHE",p.getBoolean("cpu_jit_disk_cache",true)?"1":"0");
+  env.put("ISS_CPU_ENGINE",p.getBoolean(PREF_FEX,false)?"fex":"aot");
  }
  static void show(Activity a){
   SharedPreferences p=a.getSharedPreferences("iss",0);
@@ -50,6 +53,11 @@ final class BionicRendererSettings {
   String[] keys={"cpu_jit_disk_cache","renderer_dynamic_stride","renderer_real_occlusion","renderer_batch_gc","renderer_small_blocks"};
   String[] names={AppLanguage.text("Persistent CPU code cache (less stutter after first run)","Cache persistente de código da CPU (menos travamentos)"),AppLanguage.text("Dynamic compute stride (smoke)","Stride dinâmico de compute (fumaça)"),AppLanguage.text("Real light occlusion","Oclusão real das luzes"),AppLanguage.text("Batched texture write-backs","Gravação de texturas em lote"),AppLanguage.text("Smaller memory blocks","Blocos menores de memória")};
   for(int i=0;i<keys.length;i++){final String key=keys[i];CheckBox control=new CheckBox(a);control.setText(names[i]);control.setChecked(p.getBoolean(key,true));control.setOnCheckedChangeListener((b,on)->p.edit().putBoolean(key,on).apply());panel.addView(control);}
+  CheckBox fex=new CheckBox(a);
+  fex.setText(AppLanguage.text("Use FEX instead of native AOT (compatibility, slower)","Usar FEX em vez do AOT nativo (compatibilidade, mais lento)"));
+  fex.setChecked(p.getBoolean(PREF_FEX,false));
+  fex.setOnCheckedChangeListener((b,on)->p.edit().putBoolean(PREF_FEX,on).apply());
+  panel.addView(fex);
   CheckBox stage=new CheckBox(a);
   stage.setText(AppLanguage.text("Stage binding cache without prep workers","Cache de recursos dos estágios sem workers de preparo"));
   stage.setChecked(p.getBoolean("renderer_stage_bind_memo",true));

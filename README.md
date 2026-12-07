@@ -35,8 +35,10 @@ measured numbers are published here.
 
 ## How it works
 
-- The game's x86-64 code runs through **FEX** (JIT, `cpu/`) inside the app process, with the PC
-  port's HLE runtime (`port/src/`) standing in for the PS4 system libraries.
+- The game's x86-64 code is recompiled to native ARM64 **ahead of time on the device** (from the
+  player's own eboot, US 1.07) by `bb-recomp`, and runs without x86 memory-ordering emulation.
+  **FEX** (JIT, `cpu/`, with a persistent code cache) is the fallback engine. The PC port's HLE
+  runtime (`port/src/`) stands in for the PS4 system libraries.
 - The GPU side is the PC port's shadPS4-based Vulkan renderer (`port/gpu/`), with Android paths for
   Turnip/Adreno: AHardwareBuffer presentation, mapped readbacks on unified memory, scoped barriers.
 - `tools/android/bionic/` builds everything with NDK r29; CI: [`.github/workflows/android.yml`](.github/workflows/android.yml).
@@ -57,6 +59,11 @@ This port exists because of their work:
   controls, FSR3 on Android ([iss_android](https://github.com/erickmendes22/iss_android)).
 - **Castlesea** ([infamous-second-son-pc-port](https://github.com/Castlesea/infamous-second-son-pc-port))
   and **weshayoub92** ([shadPS4-perf](https://github.com/weshayoub92/shadPS4-perf)): renderer v2 work.
+- **ducvd89**: [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) (the native
+  ARM64 AOT CPU runtime, GPL-2.0) and the
+  [Bloodborne Android Rebuild Tool](https://github.com/ducvd89/Bloodborne-android-rebuild-tool)
+  (`bb-recomp`, GPL-3.0-or-later, used unmodified from the public Shadow of the Colossus Daedalus
+  AOT release by erickmendes22).
 - The [shadPS4](https://github.com/shadps4-emu/shadPS4), [FEX](https://github.com/FEX-Emu/FEX)
   and [Mesa/Turnip](https://gitlab.freedesktop.org/mesa/mesa) projects.
 - **aidencantcode** (this fork): Android catch-up merge, optimization, UI and motion controls.

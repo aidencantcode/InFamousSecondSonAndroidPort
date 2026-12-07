@@ -127,6 +127,26 @@ jobs:
         run: |
           bash tools/android/bionic/build_cpu.sh
           bash tools/android/bionic/build_gpu.sh
+      # Native ARM64 AOT (Daedalus' path): the CPU runtime from ducvd89/Bloodborne-Android at the
+      # pinned revision replaces libisscpu.so (FEX stays in lib/fex/ as the fallback), and the
+      # bb-recomp recompiler comes from the public Shadow of the Colossus AOT release, checked
+      # against the hash in tools/android/aot/profile.json. The game itself is compiled on the
+      # device from the player's files.
+      - name: Native ARM64 AOT CPU and recompiler
+        shell: bash -el {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/bionic/lib/fex
+          cp out/bionic/lib/libisscpu.so out/bionic/lib/fex/libisscpu.so
+          git init -q out/bb-source
+          git -C out/bb-source fetch -q --depth=1 https://github.com/ducvd89/Bloodborne-Android.git b6d4cfb6972c84d4029f54765406ec143df3c30e
+          git -C out/bb-source checkout -q FETCH_HEAD
+          ISS_AOT_UPSTREAM="$PWD/out/bb-source" bash tools/android/aot/build_native_cpu.sh
+          mkdir -p out/aot-inputs
+          gh release download v0.2.0-android-aot -R erickmendes22/ShadowOfTheColossus-Android-Aot -D out/aot-inputs --clobber
+          python3 tools/android/aot/stage_compiler.py out/aot-inputs/Shadow-of-the-Colossus-Daedalus-AOT-0.2.0.apk
       - name: Game loader and AHardwareBuffer JNI bridge
         shell: bash -el {0}
         run: bash tools/android/bionic/build_native_runtime.sh
