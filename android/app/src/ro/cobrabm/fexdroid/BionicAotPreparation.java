@@ -31,6 +31,11 @@ final class BionicAotPreparation {
    default: return "Preparando AOT · "+value;
   }
  }
+ /** Download/InFamousSecondSonAndroidPort/iss-prepare.log: the AOT preparation output, readable without root. */
+ static PrintWriter sharedPrepareLog(Activity activity){
+  try{return new PrintWriter(new FileOutputStream(new File(BionicGameActivity.sharedLogDir(activity),"iss-prepare.log")),true);}
+  catch(Exception e){return new PrintWriter(new java.io.StringWriter());}
+ }
  static void run(Activity activity,String path,String patches,String token,Listener listener) throws Exception {
   File files=activity.getFilesDir();
   File script=new File(files,"issport/run-bionic.sh");
@@ -42,7 +47,8 @@ final class BionicAotPreparation {
   Process process=builder.start();
   String previous="",detail=""; boolean ready=false;
   try(BufferedReader input=new BufferedReader(new InputStreamReader(process.getInputStream(),StandardCharsets.UTF_8));
-      PrintWriter log=new PrintWriter(new FileOutputStream(new File(files,"iss.log")),true)){
+      PrintWriter log=new PrintWriter(new FileOutputStream(new File(files,"iss.log")),true);
+      PrintWriter shared=sharedPrepareLog(activity)){
    String line;
    while((line=input.readLine())!=null){
     String label=null; int percent=-1;
@@ -56,7 +62,7 @@ final class BionicAotPreparation {
       label=stage(fields[1])+(percent<0?"":" · "+percent+"%");
      }
     }else{
-     log.println(line);
+     log.println(line);shared.println(line);
      if(!line.trim().isEmpty() && !line.startsWith("BBR-"))detail=line;
      if(line.equals("ISS preparation: prepare"))label="Lendo o eboot";
      if(line.equals("ISS preparation: link_modules"))label="Vinculando os módulos do jogo";

@@ -154,6 +154,8 @@ def main():
         env['BB_AOT'] = str(library)
         env['BB_AOT_MISS_LOG'] = str(out/'aot-misses.log')
     else:
+        if native_aot:
+            env["ISS_AOT_BAKE_CODE_PATCHES"] = "1"   # patches.py: boot-time code fixes compiled in
         run_step("prepare", game, "--out", out)
         # link_modules uses boot.bin directly; link_libc is not a prerequisite.
         run_step("link_modules", game, "--out", out, *(["--native-runtime"] if native_aot else []))

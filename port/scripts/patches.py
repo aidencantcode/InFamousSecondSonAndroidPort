@@ -213,7 +213,44 @@ def compile_external(selected, segments):
     return writes
 
 
+# Native ARM64 AOT (Android, ISS_AOT_BAKE_CODE_PATCHES=1 from launch.py): the AOT compiler builds
+# native code from the linked image plus these writes, so a code fix the loader would otherwise make
+# at boot must be here; a unit rewritten at run time has no native code and stops the game.
+# Black city fix (probe.c install_iss_install_gate, US/EU 1.07): "xor eax,eax" replaces the install
+# package wait of the world section setup (eboot 0x3c3b10), as on a fully installed PS4.
+INSTALL_GATE_SITE=0x3c3bf0
+INSTALL_GATE_BEFORE=bytes.fromhex('66418b4624' '66c1f808' '98' '89433c' '498b4e20' '894b40' '48c1e931' '80e101' '6685c0'
+                                  '884b48' '0f954346')
+INSTALL_GATE_AFTER=bytes.fromhex('31c00f1f00')
+
+
+def eboot_bytes(elf, offset, length):
+    """length bytes at image offset (segment vaddr) of the plain ELF, None outside the file."""
+    phoff,=struct.unpack_from('<Q',elf,0x20)
+    phentsize,phnum=struct.unpack_from('<HH',elf,0x36)
+    for i in range(phnum):
+        kind,_,file_offset,vaddr,_,filesz,_,_=struct.unpack_from('<IIQQQQQQ',elf,phoff+i*phentsize)
+        if kind==1 and vaddr<=offset and offset+length<=vaddr+filesz:
+            return elf[file_offset+offset-vaddr:file_offset+offset-vaddr+length]
+    return None
+
+
+def baked_code_patches(out):
+    if os.environ.get('ISS_AOT_BAKE_CODE_PATCHES')!='1' or os.environ.get('ISS_INSTALL_GATE_FIX')=='0':
+        return []
+    try:
+        code=eboot_bytes((out/'eboot.elf').read_bytes(),INSTALL_GATE_SITE,len(INSTALL_GATE_BEFORE))
+    except (OSError,struct.error):
+        code=None
+    if code!=INSTALL_GATE_BEFORE:
+        print('Patches: black city fix not baked (game code not as expected)')
+        return []
+    print('Patches: black city fix baked into the native AOT image (1 write)')
+    return [(INSTALL_GATE_SITE+5,INSTALL_GATE_AFTER)]
+
+
 def write_patches(out, writes):
+    writes=list(writes)+baked_code_patches(out)
     # G3PATCH2: the patch base, so the loader can rebase pointers the patches write into
     # relocated slots.
     blob=struct.pack('<8sQQ',b'G3PATCH2',EBOOT_BASE,len(writes))

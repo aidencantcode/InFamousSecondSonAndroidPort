@@ -41,11 +41,12 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
  /** Download/InFamousSecondSonAndroidPort/iss-latest.log: the running game's output, readable in
   * the Files app and over adb for crash reports (iss-previous.log holds the run before). Falls back
   * to the app's external files directory when shared storage is not writable. */
- private File sharedLogFile(){
+ static File sharedLogDir(android.content.Context c){
   File dir=new File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),"InFamousSecondSonAndroidPort");
-  if(!dir.isDirectory()&&!dir.mkdirs()){File ext=getExternalFilesDir(null);dir=ext!=null?ext:new File(files);}
-  return new File(dir,"iss-latest.log");
+  if(!dir.isDirectory()&&!dir.mkdirs()){File ext=c.getExternalFilesDir(null);dir=ext!=null?ext:c.getFilesDir();}
+  return dir;
  }
+ private File sharedLogFile(){return new File(sharedLogDir(this),"iss-latest.log");}
  private Writer sharedLog(){
   try{
    File latest=sharedLogFile(),previous=new File(latest.getParentFile(),"iss-previous.log");
@@ -197,7 +198,15 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
       }
      }
      int exit=game.waitFor();record("Bionic game exited "+exit);
-     try(Writer shared=new OutputStreamWriter(new FileOutputStream(sharedLogFile(),true),StandardCharsets.UTF_8)){shared.write("Game exited "+exit+"\n");}catch(Exception logFailed){}
+     try(Writer shared=new OutputStreamWriter(new FileOutputStream(sharedLogFile(),true),StandardCharsets.UTF_8)){shared.write("Game exited "+exit+"\n");
+      // Native AOT misses (the code address that had no native unit) live in the app's private files.
+      File misses=new File(getFilesDir(),"issport/out/aot-misses.log");
+      if(misses.isFile()&&misses.length()>0){
+       shared.write("---- aot-misses.log ----\n");
+       byte[] data=java.nio.file.Files.readAllBytes(misses.toPath());
+       shared.write(new String(data,0,Math.min(data.length,65536),StandardCharsets.UTF_8));
+      }
+     }catch(Exception logFailed){}
      if(!destroyed&&!restarting)error(AppLanguage.text("Game stopped (","O jogo parou (")+exit+AppLanguage.text("). Export log.","). Exporte o log."));
      }finally{
       // Hold the save lock until the native writer has actually exited, even on Activity teardown.

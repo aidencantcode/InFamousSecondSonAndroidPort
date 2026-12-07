@@ -1855,6 +1855,13 @@ static void install_iss_pitch_safeguard(const char *app0, Segment *segments, uin
     puts("Camera pitch safeguard: enabled (unzoomed full diagonal at pitch limit only)");
 }
 
+/* Native ARM64 AOT (Android, launch.py sets BB_AOT to the compiled library): only code compiled ahead
+ * of time runs, from the linked image plus patches.bin. A unit a hook rewrites here at boot has no
+ * native code and the runtime stops the game when it is entered (STOP ... has no variant, exit 22).
+ * Under AOT the boot-time code hooks stay off and the black city fix comes from patches.bin
+ * (patches.py, ISS_AOT_BAKE_CODE_PATCHES). FEX translates the rewritten code and keeps them all. */
+static int iss_native_aot(void){const char *v=getenv("BB_AOT");return v && *v;}
+
 /* Black city fix (2026-11-20, Second Son 1.07). The game installs from the disc in PlayGo stages;
  * its world sections are one per chunk (71), and a section whose chunk belongs to a later stage
  * also waits for that stage's "install package" before it counts as ready (section +0x3C from the
@@ -1895,6 +1902,14 @@ static void install_iss_install_gate(const char *app0,uint64_t size){
     snprintf(path,sizeof(path),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
     iss_feature_title(path,serial,sizeof(serial));iss_feature_version(path,version,sizeof(version));
     if(strcmp(serial,"CUSA00223")||strcmp(version,"01.07"))return;
+    static const unsigned char after[]={0x31,0xc0,0x0f,0x1f,0x00}; /* xor eax,eax; nop dword [rax] */
+    if(size>=ISS_INSTALL_GATE_SITE+sizeof(iss_install_gate_before)&&
+       !memcmp(image+ISS_INSTALL_GATE_SITE,iss_install_gate_before,5)&&
+       !memcmp(image+ISS_INSTALL_GATE_SITE+5,after,sizeof(after))&&
+       !memcmp(image+ISS_INSTALL_GATE_SITE+10,iss_install_gate_before+10,sizeof(iss_install_gate_before)-10)){
+        puts("Black city fix: installed from the patch set (compiled into native AOT code)");return;
+    }
+    if(iss_native_aot()){puts("Black city fix: not in the AOT patch set; left off (a boot-time rewrite would stop native AOT)");return;}
     if(size<ISS_INSTALL_GATE_SITE+sizeof(iss_install_gate_before)||
        memcmp(image+ISS_INSTALL_GATE_SITE,iss_install_gate_before,sizeof(iss_install_gate_before))){
         puts("Black city fix: refused (game code not as expected); no writes");return;
@@ -1904,7 +1919,6 @@ static void install_iss_install_gate(const char *app0,uint64_t size){
         puts("Black city fix: wanted time of day section only (all other world sections wait for their install packages as on the original game)");
         return;
     }
-    static const unsigned char after[]={0x31,0xc0,0x0f,0x1f,0x00}; /* xor eax,eax; nop dword [rax] */
     memcpy(image+ISS_INSTALL_GATE_SITE+5,after,sizeof(after));
     puts("Black city fix: installed world sections do not wait for the Blu-ray install packages (dismal sky streams in) [ISS_INSTALL_GATE_FIX=all]");
 }
@@ -2725,7 +2739,9 @@ int main(int argc, char **argv) {
     if (features) install_iss_camera_capture(app0, segments, ns, size);
     if (features) install_iss_fsr3_native_aa(app0, segments, ns, size);
     if(features)install_live_blur(app0,segments,ns,size);
-    if(features)install_live_gameplay(app0,segments,ns,size);
+    const int aot=iss_native_aot();
+    if(features&&aot)puts("Overlay mods: gameplay adapters off under native AOT (their hooks rewrite game code)");
+    if(features&&!aot)install_live_gameplay(app0,segments,ns,size);
     if (features) install_orb_multiplier(app0, segments, ns, size);
     if (features) install_cheats(app0, segments, ns, size);
     if (features) install_actor_watch(app0, segments, ns, size);
@@ -2774,8 +2790,9 @@ int main(int argc, char **argv) {
     if (features) install_iss_hud_corners(app0, segments, ns, size);
     if (features) install_iss_hud_trace(app0, segments, ns, size);
 #endif
-    if (features) install_iss_camera_speed(app0, segments, ns, size);
-    if (features) install_iss_pitch_safeguard(app0, segments, ns, size);
+    if (features && aot) puts("Camera speed and pitch safeguard: off under native AOT (their hooks rewrite game code)");
+    if (features && !aot) install_iss_camera_speed(app0, segments, ns, size);
+    if (features && !aot) install_iss_pitch_safeguard(app0, segments, ns, size);
 #ifdef GUEST_CPU_NATIVE
     /* Benchmark tooling (rails camera, crowd density, traffic): PC-only, its stubs call host
      * helpers directly. */
