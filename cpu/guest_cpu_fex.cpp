@@ -21,6 +21,7 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/LongJump.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
 #include <array>
@@ -31,10 +32,13 @@
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/uio.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -287,6 +291,77 @@ FpsimdRecord* Fpsimd(ucontext_t* uc) {
     return nullptr;
 }
 
+// FEXCore's internal threads (the disk cache writer) are created by the frontend: plain
+// pthreads here, set up for FEX's allocator as the guest threads are.
+class HostThread final : public FEXCore::Threads::Thread {
+public:
+    struct Start {
+        FEXCore::Threads::ThreadFunc func;
+        void* arg;
+        bool low_priority;
+        char name[16];
+    };
+    explicit HostThread(Start* start) {
+        started = pthread_create(&id, nullptr, Entry, start) == 0;
+        if (!started) {
+            delete start;
+        }
+    }
+    ~HostThread() override {
+        if (joinable()) {
+            detach();
+        }
+    }
+    bool joinable() override { return started && !finished; }
+    bool join(void** ret) override {
+        if (!joinable()) return false;
+        finished = true;
+        return pthread_join(id, ret) == 0;
+    }
+    bool detach() override {
+        if (!joinable()) return false;
+        finished = true;
+        return pthread_detach(id) == 0;
+    }
+    bool IsSelf() override { return started && pthread_equal(pthread_self(), id); }
+
+private:
+    static void* Entry(void* opaque) {
+        const Start start = *static_cast<Start*>(opaque);
+        delete static_cast<Start*>(opaque);
+        if (start.name[0]) pthread_setname_np(pthread_self(), start.name);
+        if (start.low_priority) setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
+        FEXCore::Allocator::InitializeThread();
+        return start.func(start.arg);
+    }
+    pthread_t id {};
+    bool started = false;
+    bool finished = false;
+};
+
+fextl::unique_ptr<FEXCore::Threads::Thread> CreateHostThread(FEXCore::Threads::ThreadFunc func, void* arg,
+                                                              FEXCore::Threads::Flags flags, const char* name) {
+    auto* start = new HostThread::Start {func, arg, bool(flags.LowPriority), {}};
+    if (name) std::snprintf(start->name, sizeof(start->name), "%s", name);
+    return fextl::make_unique<HostThread>(start);
+}
+
+// FEX's persistent code cache: compiled blocks are stored keyed by a hash of the guest code they
+// came from (checked in full on every hit) and loaded by later runs instead of being compiled
+// again mid-game. On when the launcher passes the cache directory (ISS_FEX_CACHE_DIR), unless
+// ISS_FEX_DISK_CACHE=0. FEX owns the directory: entries of another FEX version or host CPU are
+// pruned from it on start.
+std::string DiskCacheDirectory() {
+    const char* off = std::getenv("ISS_FEX_DISK_CACHE");
+    const char* dir = std::getenv("ISS_FEX_CACHE_DIR");
+    if ((off && off[0] == '0') || !dir || !*dir) {
+        return {};
+    }
+    std::string path = dir;
+    if (path.back() != '/') path += '/';
+    return path;
+}
+
 uint64_t ReadGuest(uintptr_t address) {
     uint64_t value = 0;
     iovec local {&value, sizeof(value)}, remote {reinterpret_cast<void*>(address), sizeof(value)};
@@ -321,8 +396,14 @@ void guest_cpu_init(void* (*map)(size_t size, int prot)) {
     }();
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHE,
                          dynamic_l1 ? "1" : "0");
-    std::printf("ISS_FEX_CACHE dynamic_l1=%d disk_cache=unchanged tso=unchanged\n",
-                int(dynamic_l1));
+    FEXCore::Threads::Thread::SetInternalPointers({.CreateThread = CreateHostThread, .CleanupAfterFork = [] {}});
+    const std::string disk_cache = DiskCacheDirectory();
+    if (!disk_cache.empty()) {
+        FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, std::string_view(disk_cache));
+        FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "1");
+    }
+    std::printf("ISS_FEX_CACHE dynamic_l1=%d disk_cache=%s tso=unchanged\n",
+                int(dynamic_l1), disk_cache.empty() ? "off" : disk_cache.c_str());
     const auto features = FEX::FetchHostFeatures();
     wide_xmm = features.SupportsAVX && features.SupportsSVE256;
     ctx = FEXCore::Context::Context::CreateNewContext(features).release();

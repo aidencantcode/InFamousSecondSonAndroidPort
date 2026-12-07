@@ -119,6 +119,7 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
   e.put("ISS_PRESENT_SOCKET",base+"/present.sock");
   e.put("TLG_PAD_FILE",base+"/android-pad.state");
   if(input!=null)e.put("ISS_INPUT_SHM",input.path());
+  e.put("ISS_FEX_CACHE_DIR",base+"/fex-cache/");
   e.put("TLG_SHOW_FPS","0");
   e.put("TLG_ANDROID_FPS_ONLY","1");
   android.content.SharedPreferences prefs=getSharedPreferences("iss",0);

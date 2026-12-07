@@ -40,13 +40,15 @@ final class BionicRendererSettings {
   env.put("ISS_NATIVE_PASSES_ARM64_SECONDARY",
       p.getBoolean("renderer_native_secondary_depth",false)?"1":"0");
   env.put("ISS_NATIVE_PASSES_ARM64_COLOR_PASSES","0");
+  // FEX persistent code cache: blocks compiled in earlier runs are loaded instead of re-JITed.
+  env.put("ISS_FEX_DISK_CACHE",p.getBoolean("cpu_jit_disk_cache",true)?"1":"0");
  }
  static void show(Activity a){
   SharedPreferences p=a.getSharedPreferences("iss",0);
   LinearLayout panel=new LinearLayout(a);panel.setOrientation(1);panel.setPadding(24,12,24,12);
   TextView help=new TextView(a);help.setText(AppLanguage.text("Changes apply on next game start. Disable a correction to compare rendering and stability.","As alterações valem no próximo início do jogo. Desative uma correção para comparar imagem e estabilidade."));panel.addView(help);
-  String[] keys={"renderer_dynamic_stride","renderer_real_occlusion","renderer_batch_gc","renderer_small_blocks"};
-  String[] names={AppLanguage.text("Dynamic compute stride (smoke)","Stride dinâmico de compute (fumaça)"),AppLanguage.text("Real light occlusion","Oclusão real das luzes"),AppLanguage.text("Batched texture write-backs","Gravação de texturas em lote"),AppLanguage.text("Smaller memory blocks","Blocos menores de memória")};
+  String[] keys={"cpu_jit_disk_cache","renderer_dynamic_stride","renderer_real_occlusion","renderer_batch_gc","renderer_small_blocks"};
+  String[] names={AppLanguage.text("Persistent CPU code cache (less stutter after first run)","Cache persistente de código da CPU (menos travamentos)"),AppLanguage.text("Dynamic compute stride (smoke)","Stride dinâmico de compute (fumaça)"),AppLanguage.text("Real light occlusion","Oclusão real das luzes"),AppLanguage.text("Batched texture write-backs","Gravação de texturas em lote"),AppLanguage.text("Smaller memory blocks","Blocos menores de memória")};
   for(int i=0;i<keys.length;i++){final String key=keys[i];CheckBox control=new CheckBox(a);control.setText(names[i]);control.setChecked(p.getBoolean(key,true));control.setOnCheckedChangeListener((b,on)->p.edit().putBoolean(key,on).apply());panel.addView(control);}
   CheckBox stage=new CheckBox(a);
   stage.setText(AppLanguage.text("Stage binding cache without prep workers","Cache de recursos dos estágios sem workers de preparo"));
