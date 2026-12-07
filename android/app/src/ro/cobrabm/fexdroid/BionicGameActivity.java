@@ -182,7 +182,7 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
      }
      int exit=game.waitFor();record("Bionic game exited "+exit);
      // A copy adb can read (Android/data/<app>/files/iss.log), for crash reports without Export log.
-     try{File ext=getExternalFilesDir(null);if(ext!=null)java.nio.file.Files.copy(new File(files,"iss.log").toPath(),new File(ext,"iss.log").toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);}catch(Exception ignored){}
+     try{File ext=getExternalFilesDir(null);if(ext!=null)java.nio.file.Files.copy(new File(files,"iss.log").toPath(),new File(ext,"iss.log").toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);}catch(Exception copyFailed){}
      if(!destroyed&&!restarting)error(AppLanguage.text("Game stopped (","O jogo parou (")+exit+AppLanguage.text("). Export log.","). Exporte o log."));
      }finally{
       // Hold the save lock until the native writer has actually exited, even on Activity teardown.
