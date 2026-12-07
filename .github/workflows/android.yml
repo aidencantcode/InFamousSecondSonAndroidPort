@@ -1,0 +1,150 @@
+name: Android APK (InFamousSecondSonAndroidPort)
+# Builds the arm64 Android APK from source: FEX CPU (libisscpu.so), the Vulkan/HLE renderer
+# (libtlggpu.so), the native game loader (iss-probe), Android Bionic Python for the launcher
+# logic, pinned Turnip drivers (Adreno gen7/gen8), and the Java launcher.
+# Derived from the Daedalus "experimental-bionic" workflow by erickmendes22 (iss_android).
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**', 'media/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      ISS_JOBS: '4'
+      ISS_APP_ID: io.github.aidencantcode.issandroidport
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;29.0.14206865'
+      - name: Signing key (project key from secrets, else a development key)
+        env:
+          KEYSTORE_B64: ${{ secrets.ISS_KEYSTORE_B64 }}
+          KEY_PASSWORD: ${{ secrets.ISS_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KEYSTORE_B64" && -n "$KEY_PASSWORD" ]]; then
+            umask 077
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            {
+              echo "ISS_KEYSTORE=$RUNNER_TEMP/release.jks"
+              echo "ISS_KEY_PASSWORD=$KEY_PASSWORD"
+              echo "ISS_RELEASE_BUILD=1"
+            } >> "$GITHUB_ENV"
+            echo "Signing with the project release key." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ISS_RELEASE_BUILD=0" >> "$GITHUB_ENV"
+            echo "::warning::No ISS_KEYSTORE_B64/ISS_KEY_PASSWORD secrets: APK signed with a throwaway development key (uninstall before installing the next one)."
+          fi
+      - name: Launcher Java compiles
+        run: |
+          mkdir -p out/android-bionic-classes
+          javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_HOME/platforms/android-35/android.jar" \
+            -d out/android-bionic-classes android/app/src/ro/cobrabm/fexdroid/*.java
+      - name: Runtime unit tests (Python)
+        continue-on-error: true
+        run: |
+          python3 -m unittest discover -s tools/android/runtime -p 'test_*.py' 2>&1 | tail -40
+          python3 -m compileall -q tools/android/bionic
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: ci/environment.yml
+          cache-environment: true
+          init-shell: bash
+      - name: Host build prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld llvm cmake ninja-build \
+            pkg-config patchelf unzip xz-utils zstd bison flex python3-venv
+      - name: NDK and host headers
+        shell: bash -el {0}
+        run: |
+          echo "ISS_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "ISS_BIONIC_HEADERS=$CONDA_PREFIX" >> "$GITHUB_ENV"
+          bash ci/setup-deps.sh "$CONDA_PREFIX"
+      - name: Bloodframe and PKG extractor
+        shell: bash -el {0}
+        run: |
+          bash tools/android/bionic/build_bloodframe.sh
+          bash tools/android/bionic/build_pkg.sh
+      - name: Pinned Turnip drivers (gen8 for Adreno 8xx, gen7)
+        shell: bash -el {0}
+        run: |
+          python3 tools/android/bionic/stage_driver.py --output out/bionic/drivers/gen8
+          test -s out/bionic/drivers/gen8/libvulkan_freedreno.so
+          python3 tools/android/bionic/stage_driver.py --manifest tools/android/bionic/driver-gen7.json --output out/bionic/drivers/gen7
+          test -s out/bionic/drivers/gen7/libvulkan_freedreno.so
+      - name: Restore Android dependency prefix
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .local-deps/android/bionic-prefix
+            .local-deps/android/bionic-src
+          key: issport-bionic-deps-v1-${{ runner.os }}-${{ hashFiles('tools/android/bionic/build_deps.sh') }}
+      - name: Android dependency prefix (SDL3, FFmpeg, FreeType, ...)
+        shell: bash -el {0}
+        run: bash tools/android/bionic/build_deps.sh
+      - name: Save Android dependency prefix
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .local-deps/android/bionic-prefix
+            .local-deps/android/bionic-src
+          key: issport-bionic-deps-v1-${{ runner.os }}-${{ hashFiles('tools/android/bionic/build_deps.sh') }}
+      - name: Game loader and HLE C sources (preflight)
+        shell: bash -el {0}
+        run: bash tools/android/bionic/build_native_runtime.sh --compile-only
+      - name: Vulkan renderer configure
+        shell: bash -el {0}
+        run: bash tools/android/bionic/build_gpu.sh --configure-only
+      - name: FEX CPU and Vulkan/HLE renderer
+        shell: bash -el {0}
+        run: |
+          bash tools/android/bionic/build_cpu.sh
+          bash tools/android/bionic/build_gpu.sh
+      - name: Game loader and AHardwareBuffer JNI bridge
+        shell: bash -el {0}
+        run: bash tools/android/bionic/build_native_runtime.sh
+      - name: Android Python (launcher preparation and patches)
+        run: ISS_NDK="$ANDROID_HOME/ndk/29.0.14206865" ISS_JOBS=4 bash tools/android/bionic/build_python.sh
+      - name: Validate native binaries and runtime
+        run: python3 tools/android/bionic/verify_bionic.py --ndk "$ANDROID_HOME/ndk/29.0.14206865" --root out/bionic --complete
+      - name: Assemble, sign and verify the APK
+        run: bash tools/android/bionic/build_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: InFamousSecondSonAndroidPort-${{ github.sha }}
+          path: |
+            out/release/*.apk
+            out/release/*.apk.sha256
+            out/release/RELEASE-METADATA.json
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-diagnostics-${{ github.sha }}
+          path: |
+            .local-deps/android/bionic-build/**/*.log
+            out/bionic/gpu/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore

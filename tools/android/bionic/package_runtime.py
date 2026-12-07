@@ -3,6 +3,7 @@
 from pathlib import Path
 import hashlib
 import json
+import os
 import subprocess
 import shutil
 import tarfile
@@ -63,7 +64,7 @@ def main():
                      base / "licenses/libucontext-LICENSE.txt")
         (stage / "runtime-manifest.json").write_text(
             json.dumps({"schema": 1, "runtime_backend": "android-bionic",
-                        "application_id": "com.daedalus.iss.bionic",
+                        "application_id": os.environ.get("ISS_APP_ID", "io.github.aidencantcode.issandroidport"),
                         "version": version, "source_commit": commit,
                         "game": "inFAMOUS Second Son",
                         "drivers": {"gen8": json.loads((ROOT / "tools/android/bionic/driver.json").read_text()),

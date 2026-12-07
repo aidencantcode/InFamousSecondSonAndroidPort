@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ def main():
     xml = ET.parse(ROOT / 'android/app/BionicAndroidManifest.xml').getroot()
     version = xml.get(ANDROID + 'versionName')
     code = xml.get(ANDROID + 'versionCode')
-    package = xml.get('package')
+    package = os.environ.get('ISS_APP_ID', 'io.github.aidencantcode.issandroidport')
     badging = subprocess.check_output([args.aapt, 'dump', 'badging', str(args.apk)], text=True)
     for expected in (f"name='{package}'", f"versionCode='{code}'", f"versionName='{version}'"):
         if expected not in badging.splitlines()[0]:
@@ -36,7 +37,7 @@ def main():
     certs = [v.replace(':', '').lower() for v in certs]
     pinned = (ROOT / 'tools/android/bionic/signing-certificate.sha256').read_text().strip()
     if certs != [pinned]:
-        raise SystemExit('Release signer differs from Build 65; restore the original signing key')
+        raise SystemExit('Release signer differs from the pinned project key (signing-certificate.sha256)')
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     with zipfile.ZipFile(args.apk) as apk:
         runtime = apk.read('assets/runtime.tar.gz')
@@ -53,8 +54,8 @@ def main():
     digest = hashlib.sha256(args.apk.read_bytes()).hexdigest()
     args.apk.with_suffix('.apk.sha256').write_text(f'{digest}  {args.apk.name}\n')
     metadata = {'version': version, 'version_code': int(code), 'application_id': package,
-                'source_commit': commit, 'source_repository': 'https://github.com/erickmendes22/iss_android',
-                'source_branch': 'experimental-bionic', 'apk': args.apk.name,
+                'source_commit': commit, 'source_repository': 'https://github.com/aidencantcode/InFamousSecondSonAndroidPort',
+                'source_branch': os.environ.get('GITHUB_REF_NAME', 'main'), 'apk': args.apk.name,
                 'apk_sha256': digest, 'runtime_sha256': runtime_hash,
                 'signer_certificate_sha256': pinned, 'min_android_api': 30,
                 'abi': 'arm64-v8a', 'runtime_backend': 'android-bionic'}
@@ -62,7 +63,7 @@ def main():
     (destination / 'RELEASE-METADATA.json').write_text(json.dumps(metadata, indent=2) + '\n')
     shutil.copy2(ROOT / f'docs/RELEASE_NOTES_v{version}.md', destination / 'RELEASE_NOTES.md')
     shutil.copy2(ROOT / 'port/LICENSE', destination / 'LICENSE.txt')
-    print(f'Release {version} verified: package, version, original signer, runtime and SHA-256')
+    print(f'Release {version} verified: package, version, project signer, runtime and SHA-256')
     print(f'Source commit: {commit}')
 
 
