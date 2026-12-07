@@ -31,7 +31,7 @@ public final class BionicMainActivity extends Activity {
   ImageView art=new ImageView(this);art.setImageResource(getResources().getIdentifier("infamous","drawable",getPackageName()));art.setScaleType(ImageView.ScaleType.CENTER_CROP);art.setAlpha(.28f);root.addView(art,new android.widget.FrameLayout.LayoutParams(-1,-1));root.setBackgroundColor(0xff12090c);
   LinearLayout chrome=new LinearLayout(this);chrome.setOrientation(1);chrome.setPadding(dp(18),dp(12),dp(18),dp(12));root.addView(chrome,new android.widget.FrameLayout.LayoutParams(-1,-1));
   TextView title=label("inFAMOUS SECOND SON",26,0xfffff1e9);title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);chrome.addView(title);
-  chrome.addView(label("DAEDALUS  ·  0.2  ·  ANDROID BIONIC",12,0xffff642d));
+  chrome.addView(label("ANDROID PORT  ·  0.3  ·  ANDROID BIONIC",12,0xffff642d));
   status=label("",13,0xffddc3be);status.setPadding(0,dp(12),0,dp(8));chrome.addView(status);
   progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setIndeterminate(true);progress.setVisibility(android.view.View.GONE);chrome.addView(progress);
   pages=new LinearLayout(this);pages.setOrientation(1);chrome.addView(pages,new LinearLayout.LayoutParams(-1,0,1));
@@ -56,7 +56,7 @@ public final class BionicMainActivity extends Activity {
   for(int i=0;i<tabs.length;i++){final int index=i;Button b=new Button(this);b.setText(tabs[i]);b.setAllCaps(false);b.setTextSize(12);b.setTextColor(i==page?0xfffff1e9:0xffc7aba8);b.setBackground(background(i==page?0xffad2532:0x00211015,0x00000000));navigation.addView(b,new LinearLayout.LayoutParams(0,dp(62),1));b.setOnClickListener(v->{if(!busy)showPage(index);});}
   ScrollView sc=new ScrollView(this);sc.setFillViewport(true);LinearLayout content=new LinearLayout(this);content.setOrientation(1);content.setPadding(0,0,0,dp(18));sc.addView(content);pages.addView(sc,new LinearLayout.LayoutParams(-1,-1));
   if(page==0){
-   LinearLayout game=card(content,AppLanguage.text("GAME", "JOGO"));button(game,AppLanguage.text("▶  Prepare AOT and play", "▶  Preparar AOT e jogar"),this::launch);button(game,AppLanguage.text("Select game folder", "Selecionar pasta do jogo"),this::choose);button(game,AppLanguage.text("Install game from PKG", "Instalar jogo por PKG"),()->installPkg(false));button(game,AppLanguage.text("Install update from PKG", "Instalar atualização por PKG"),()->installPkg(true));
+   LinearLayout game=card(content,AppLanguage.text("GAME", "JOGO"));button(game,AppLanguage.text("▶  Play", "▶  Jogar"),this::launch);button(game,AppLanguage.text("Select game folder", "Selecionar pasta do jogo"),this::choose);button(game,AppLanguage.text("Install game from PKG", "Instalar jogo por PKG"),()->installPkg(false));button(game,AppLanguage.text("Install update from PKG", "Instalar atualização por PKG"),()->installPkg(true));
    directStart=BionicStartupSettings.toggle(this);game.addView(directStart);actions.add(directStart);
    LinearLayout video=card(content,AppLanguage.text("DISPLAY AND PERFORMANCE", "EXIBIÇÃO E DESEMPENHO"));button(video,AppLanguage.text("FPS and VSync · ", "FPS e VSync · ")+BionicPerformanceSettings.summary(this),()->BionicPerformanceSettings.show(this,()->showPage(0)));button(video,AppLanguage.text("Video", "Vídeo"),()->BionicVideoSettings.showVideo(this));
    button(video,AppLanguage.text("Readback — smoke and powers", "Readback — fumaça e poderes")+" · "+BionicReadbackSettings.summary(this),()->BionicReadbackSettings.show(this,()->showPage(0)));
@@ -70,7 +70,7 @@ public final class BionicMainActivity extends Activity {
    LinearLayout logs=card(content,AppLanguage.text("LOGS","REGISTROS"));button(logs,AppLanguage.text("Export latest log", "Exportar último log"),()->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain").putExtra(Intent.EXTRA_TITLE,"iss-android.log"),3));
    LinearLayout fg=card(content,"LOSSLESS.DLL · BLOODFRAME");button(fg,AppLanguage.text("Import Lossless.dll", "Importar Lossless.dll"),()->FramegenSettings.chooseDll(this));
   }else{
-   LinearLayout about=card(content,"inFAMOUS SECOND SON — DAEDALUS FORK");about.addView(label(AppLanguage.text("Version","Versão")+" 0.2\n"+AppLanguage.text("Android port with a Bionic runtime.","Port para Android com runtime Bionic.")+"\n\n"+AppLanguage.text("Fork and modifications:","Fork e modificações:")+" erickmendes22\nDaedalus Emulator\n\n"+AppLanguage.text("Base project:","Projeto base:")+" HayatoG/iss_pc\n\n"+"ARM64 AOT · CUSA00004 · TSO off\nModified compiler: ducvd89 · GPL-3.0-or-later\nhttps://github.com/ducvd89/Bloodborne-android-rebuild-tool",17,0xfffff1e9));button(about,"YouTube · @daedalusemulator",()->startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://www.youtube.com/@daedalusemulator"))));button(about,"GitHub · iss_android",()->startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://github.com/erickmendes22/iss_android"))));
+   LinearLayout about=card(content,"InFamousSecondSonAndroidPort");about.addView(label(AppLanguage.text("Version","Versão")+" 0.3\n"+AppLanguage.text("Android port with a Bionic runtime.","Port para Android com runtime Bionic.")+"\n\n"+AppLanguage.text("Fork and modifications:","Fork e modificações:")+" erickmendes22\nDaedalus Emulator\n\n"+AppLanguage.text("Base project:","Projeto base:")+" HayatoG/iss_pc\n\n"+"ARM64 AOT · CUSA00004 · TSO off\nModified compiler: ducvd89 · GPL-3.0-or-later\nhttps://github.com/ducvd89/Bloodborne-android-rebuild-tool",17,0xfffff1e9));button(about,"YouTube · @daedalusemulator",()->startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://www.youtube.com/@daedalusemulator"))));button(about,"GitHub · InFamousSecondSonAndroidPort",()->startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://github.com/aidencantcode/InFamousSecondSonAndroidPort"))));button(about,"GitHub · iss_android (Daedalus)",()->startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://github.com/erickmendes22/iss_android"))));
    LinearLayout help=card(content,AppLanguage.text("CONTROLS", "CONTROLES"));help.addView(label(AppLanguage.text("TOUCH: two fingers to move the car.\nD-pad: gradual swipe; hold a direction to continue.\nGraffiti: L3 + R3 enables the virtual sensor; ✕ shakes the can, R2 sprays and the left stick aims.\n\nOpen the game menu from the left edge or with the Back button.", "TOUCH: dois dedos para mover o carro.\nD-pad: deslize gradual; mantenha pressionado para continuar.\nGrafite: L3 + R3 ativa o sensor virtual; ✕ sacode a lata, R2 pinta e o analógico esquerdo mira.\n\nAbra o menu do jogo pela borda esquerda ou pelo botão Voltar."),16,0xffddc3be));
   }
  }
@@ -118,14 +118,16 @@ public final class BionicMainActivity extends Activity {
   String path=getSharedPreferences("iss",0).getString("game_dir","");if(!new File(path,"eboot.bin").canRead()||!new File(path,"art").isDirectory()||!new File(path,"art").canRead()){status.setText(AppLanguage.text("Choose the inFAMOUS game folder containing eboot.bin and readable art/.","Escolha a pasta de inFAMOUS com eboot.bin e art/ acessível."));return;}
   setBusy(true);
   progress.setIndeterminate(true);
-  status.setText(AppLanguage.text("Preparing native AOT…","Preparando AOT nativo…"));
+  status.setText(AppLanguage.text("Preparing the game…","Preparando o jogo…"));
   String token=java.util.UUID.randomUUID().toString();
   String patches=BionicAotPreparation.patches(getSharedPreferences("iss",0));
+  final boolean[] aot={false};
   new Thread(()->{
    try {
     try(BionicSession.Guard guard=BionicSession.acquire(getFilesDir())){
      BionicRuntimeInstaller.install(this);
-     BionicAotPreparation.run(this,path,patches,token,(message,percent)->runOnUiThread(()->{
+     aot[0]=BionicRuntimeInstaller.nativeAot(this);
+     if(aot[0])BionicAotPreparation.run(this,path,patches,token,(message,percent)->runOnUiThread(()->{
       if(isDestroyed()||isFinishing())return;
       status.setText(message);
       progress.setIndeterminate(percent<0);
@@ -135,13 +137,13 @@ public final class BionicMainActivity extends Activity {
     runOnUiThread(()->{
      if(isDestroyed()||isFinishing())return;
      setBusy(false);
-     status.setText(AppLanguage.text("AOT ready","AOT pronto"));
+     status.setText(aot[0]?AppLanguage.text("AOT ready","AOT pronto"):AppLanguage.text("Starting…","Iniciando…"));
      startActivityForResult(new Intent(this,BionicGameActivity.class)
-         .putExtra("game_dir",path).putExtra("aot_token",token),GAME_REQUEST);
+         .putExtra("game_dir",path).putExtra("aot_token",aot[0]?token:null),GAME_REQUEST);
     });
    }catch(Exception e){runOnUiThread(()->{
     if(isDestroyed()||isFinishing())return;
-    setBusy(false);status.setText(AppLanguage.text("AOT preparation failed: ","Falha ao preparar AOT: ")+e.getMessage());
+    setBusy(false);status.setText(AppLanguage.text("Could not start: ","Não foi possível iniciar: ")+e.getMessage());
    });}
   },"iss-prepare-aot").start();
  }

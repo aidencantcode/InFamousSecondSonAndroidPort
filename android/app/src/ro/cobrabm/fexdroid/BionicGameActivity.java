@@ -141,8 +141,8 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
 
   }
   e.put("ISS_PATCHES",BionicAotPreparation.patches(prefs));
-  e.put("ISS_AOT_MODE","run");
-  e.put("ISS_AOT_TOKEN",getIntent().getStringExtra("aot_token"));
+  String aotToken=getIntent().getStringExtra("aot_token");
+  if(aotToken!=null){e.put("ISS_AOT_MODE","run");e.put("ISS_AOT_TOKEN",aotToken);}
   e.put("TLG_BP09","0");e.put("TLG_BC_TINY","0");
   e.put("TLG_OUTPUT_RES",outputResolution);
   return p.start();
