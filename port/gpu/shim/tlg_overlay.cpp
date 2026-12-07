@@ -2395,7 +2395,7 @@ void BenchPanel() {
         const float y = at.y + height * (1.0f - line / 50.0f);
         list->AddLine(ImVec2(at.x, y), ImVec2(at.x + width, y), IM_COL32(255, 255, 255, 60));
     }
-    ImGui::TextDisabled(TL("frame time, last 300 frames (lines: 60 and 30 FPS)",
+    ImGui::TextDisabled("%s", TL("frame time, last 300 frames (lines: 60 and 30 FPS)",
                            "tempo de quadro, últimos 300 quadros (linhas: 60 e 30 FPS)"));
     ImGui::End();
 }

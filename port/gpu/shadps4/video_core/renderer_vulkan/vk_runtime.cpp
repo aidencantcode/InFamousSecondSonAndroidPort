@@ -1075,8 +1075,7 @@ void Runtime::FlushBarriers() {
     }
     scheduler.EndRendering();
     if (trace_flush) {
-        TLG_IMG_TRACE("FlushBarriers: EndRendering done
-");
+        TLG_IMG_TRACE("FlushBarriers: EndRendering done\n");
     }
     scheduler.Record([memory = buffer_barrier, has_memory = dep_info.memoryBarrierCount != 0,
                       trace_flush,
