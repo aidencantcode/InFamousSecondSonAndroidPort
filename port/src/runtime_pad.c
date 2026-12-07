@@ -895,7 +895,7 @@ static void sample_motion(PadData *d, const PadSnap *g, const bool *k) {
             motion.q=quat_norm(quat_mul(motion.q,fix));
         }
         for (int i=0;i<3;++i) { d->acceleration[i]=a[i]; d->angular_velocity[i]=gyro[i]; }
-        const float gain=g ? accel_gain(g->vendor) : raw_gain;
+        const float gain=(g && g->sensors) ? accel_gain(g->vendor) : raw_gain;
         if (gain!=1.f) accel_boost(d->acceleration,motion.gravity,gain,motion.boosting ? dt : 0.f);
         motion.boosting=1;
         if (motion.reset) motion.ref=(Quat){motion.q.w,-motion.q.x,-motion.q.y,-motion.q.z};
