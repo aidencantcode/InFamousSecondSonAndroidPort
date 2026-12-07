@@ -42,6 +42,8 @@ void runtime_pad_pause_attach(const unsigned char *image,size_t size,int first_l
 #include "iss_bench_actions.h"
 #include "dpad_swipe.h"
 #include "iss_menu_state.h"
+#include "iss_input_shm.h"
+#include "iss_phone_motion.h"
 #include <sys/stat.h>
 
 #define ERR_INVALID_ARG ((int32_t)0x80920001)
@@ -720,6 +722,10 @@ static bool snap_button(const PadSnap *g, int button) {
 
 
 static struct { uint32_t buttons; int stick[4], trigger[2]; int sensor_mode,mobile_controls; } injected={0,{-1,-1,-1,-1},{-1,-1},-1,0};
+/* ISS_INPUT_SHM (iss_input_shm.h): the Android launcher's shared-memory pad and motion state. */
+static IssInputState input_state;
+static int input_state_valid;
+static IssPhoneMotion phone_motion;
 static int android_spray_stick_pair(const int axes[4], int mobile) {
     if(mobile) return 2; /* no left movement fallback, even when the right stick is idle */
     return ((axes[2]>=0 && abs(axes[2]-128)>13) ||
@@ -844,6 +850,38 @@ static void sample_motion(PadData *d, const PadSnap *g, const bool *k) {
             spray_axis_x=spray_axis_y=0.f;
         }
     }
+    /* The handheld's own gyro/accelerometer (iss_phone_motion.h): AUTO turns a tilt into the can
+     * held on its side, a shake into the can's rattle, and the gyro into its aim; RAW hands the
+     * sensors to the game as a DualShock 4's. */
+    int phone_can=0;
+    float raw_gain=0.f;
+    if (android_pad_enabled() && input_state_valid && (input_state.flags & ISS_INPUT_F_MOTION_VALID)) {
+        if (input_state.motion_mode==ISS_MOTION_RAW && !real) {
+            memcpy(gyro,input_state.gyro,sizeof(gyro));
+            memcpy(accel,input_state.accel,sizeof(accel));
+            raw_gain=input_state.shake_gain>0.f ? input_state.shake_gain : 1.f;
+            real=1;
+        } else if (input_state.motion_mode==ISS_MOTION_AUTO) {
+            const IssPhoneMotionStep step=iss_phone_motion_step(&phone_motion,&input_state,now);
+            if (step.side) {
+                roll=step.side>0 ? 1.5708f : -1.5708f;
+                simulated=1; phone_can=1;
+                const float sens=(input_state.aim_sensitivity>0.f ? input_state.aim_sensitivity : 1.f)*tlggpu_sensor_aim_scale();
+                motion.yaw-=step.yaw*sens;
+                motion.aim_pitch+=step.pitch*sens;
+                motion.yaw=fminf(fmaxf(motion.yaw,-1.4f),1.4f);
+                motion.aim_pitch=fminf(fmaxf(motion.aim_pitch,-1.2f),1.2f);
+            }
+            if (step.shake) { shake=1; simulated=1; }
+            static int last_side=2;
+            if (step.side!=last_side) {
+                if (last_side!=2) printf("Runtime: phone motion: can %s (roll %.0f deg)
+",
+                                         step.side ? (step.side>0 ? "on its right side" : "on its left side") : "put down",step.roll_deg);
+                last_side=step.side;
+            }
+        }
+    }
     if (real && !simulated) {
         /* Integrate the gyro, then pull slowly toward the measured gravity (complementary filter). */
         Quat w={0,gyro[0]*dt*0.5f,gyro[1]*dt*0.5f,gyro[2]*dt*0.5f};
@@ -858,7 +896,7 @@ static void sample_motion(PadData *d, const PadSnap *g, const bool *k) {
             motion.q=quat_norm(quat_mul(motion.q,fix));
         }
         for (int i=0;i<3;++i) { d->acceleration[i]=a[i]; d->angular_velocity[i]=gyro[i]; }
-        const float gain=accel_gain(g->vendor);
+        const float gain=g ? accel_gain(g->vendor) : raw_gain;
         if (gain!=1.f) accel_boost(d->acceleration,motion.gravity,gain,motion.boosting ? dt : 0.f);
         motion.boosting=1;
         if (motion.reset) motion.ref=(Quat){motion.q.w,-motion.q.x,-motion.q.y,-motion.q.z};
@@ -868,7 +906,7 @@ static void sample_motion(PadData *d, const PadSnap *g, const bool *k) {
         const float rate=dt>0 ? 1.f-expf(-dt*12.f) : 1.f;
         const Quat old=motion.q;
         motion.roll+=(roll-motion.roll)*rate; motion.pitch+=(pitch-motion.pitch)*rate;
-        if (!motion.mode && !key_can) { motion.yaw-=motion.yaw*rate; motion.aim_pitch-=motion.aim_pitch*rate; } /* back to centre */
+        if (!motion.mode && !key_can && !phone_can) { motion.yaw-=motion.yaw*rate; motion.aim_pitch-=motion.aim_pitch*rate; } /* back to centre */
         const float up=motion.pitch+motion.aim_pitch;
         Quat qr={cosf(motion.roll*0.5f),0,0,sinf(-motion.roll*0.5f)}; /* roll about z (toward player) */
         Quat qp={cosf(up*0.5f),sinf(up*0.5f),0,0};                   /* pitch about x */
@@ -1300,8 +1338,40 @@ static uint64_t replay_start; /* 0: (re)start at the next sample */
 static int android_dpad_swipe;
 static IssDpadSwipe android_swipe;
 static struct { int down,x,y,id; } android_finger;
+/* ISS_INPUT_SHM: fills the injected state from the launcher's shared memory (no throttle: a
+ * memory read). 1 when the shared page is in use, so the state file is not read. */
+static int read_inject_shm(void) {
+    static const volatile unsigned char *shm; static int checked;
+    if (!checked) {
+        checked=1;
+        shm=iss_input_shm_open(getenv("ISS_INPUT_SHM"));
+        if (shm) puts("Runtime: Android input over shared memory (ISS_INPUT_SHM)");
+    }
+    if (!shm) return 0;
+    IssInputState s;
+    const int r=iss_input_shm_read(shm,input_state_valid ? input_state.sequence : 0,&s);
+    if (r!=1) return input_state_valid || r==2; /* torn or unchanged: keep the last state */
+    input_state=s; input_state_valid=1;
+    injected.buttons=0;
+    for (int i=0;i<ISS_INPUT_B_NAMED;++i) if (s.buttons&(1u<<i)) injected.buttons|=ps_names[i].ps;
+    if (s.buttons&(1u<<ISS_INPUT_B_TOUCHPAD_BOTH)) injected.buttons|=CLICK_LEFT|CLICK_RIGHT;
+    android_dpad_swipe=!!(s.flags&ISS_INPUT_F_DPAD_SWIPE);
+    injected.mobile_controls=!!(s.flags&ISS_INPUT_F_MOBILE);
+    injected.sensor_mode=(s.flags&ISS_INPUT_F_SENSOR_MODE_SET) ? !!(s.flags&ISS_INPUT_F_SENSOR_MODE) : -1;
+    android_menu_mode=!!(s.flags&ISS_INPUT_F_MENU);
+    android_menu_automatic=!!(s.flags&ISS_INPUT_F_AUTO);
+    android_finger.down=!!(s.flags&ISS_INPUT_F_FINGER);
+    android_finger.x=s.tx<0?0:s.tx>1919?1919:s.tx;
+    android_finger.y=s.ty<0?0:s.ty>942?942:s.ty;
+    android_finger.id=s.tid&127;
+    injected_motion=0;
+    for (int i=0;i<4;++i) injected.stick[i]=s.axes[i];
+    for (int i=0;i<2;++i) injected.trigger[i]=s.axes[4+i];
+    return 1;
+}
 static void read_inject(void) {
     static const char *path; static int checked; static uint64_t last_check; static struct timespec mtime;
+    if (read_inject_shm()) return;
     if (!checked) { path=getenv("TLG_PAD_FILE"); checked=1; }
     if (!path || !*path) return;
     uint64_t now=now_us();

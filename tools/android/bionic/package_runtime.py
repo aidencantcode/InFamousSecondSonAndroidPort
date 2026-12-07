@@ -31,6 +31,10 @@ def main():
             directory.mkdir(parents=True)
             for name in names:
                 origin = SRC / kind / name
+                # Bloodframe (optional frame generation, dlopen'd only when enabled) is not built
+                # by this port's CI: its dxbc dependency is no longer public.
+                if name == "libbloodframe.so" and not origin.is_file():
+                    continue
                 if not origin.is_file() or not origin.stat().st_size:
                     raise RuntimeError(f"Missing Bionic binary: {origin}")
                 shutil.copy2(origin, directory / name)

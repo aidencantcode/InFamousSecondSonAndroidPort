@@ -11,9 +11,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
 import java.util.Set;
 
-/** Android gamepad events -> issport's atomic pad-state file, without /dev/input permissions. */
+/** Android gamepad and touch events -> the game's pad state: the shared input page
+ * (InputChannel, read by the runtime at every poll) or, without one, the atomic state file. */
 final class PadBridge {
     private final File state;
+    private InputChannel channel;
+    void setChannel(InputChannel c){channel=c;write();}
     private boolean swapFaceButtons;
     private boolean dpadSwipe;
     private boolean mobileControls=true;
@@ -103,7 +106,7 @@ final class PadBridge {
         if (e.getAction()==KeyEvent.ACTION_DOWN) keys.add(name);
         else if (e.getAction()==KeyEvent.ACTION_UP) keys.remove(name);
         sensorChord(keys.contains("l3")&&keys.contains("r3"),false);
-        // Publish button transitions immediately; the runtime samples at 20 ms intervals.
+        // Publish button transitions immediately (the shared page is read at every game poll).
         write();
         return true;
     }
@@ -118,7 +121,9 @@ final class PadBridge {
         r2=trigger(Math.max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER),e.getAxisValue(MotionEvent.AXIS_GAS)));
         hatX=Math.round(e.getAxisValue(MotionEvent.AXIS_HAT_X));
         hatY=Math.round(e.getAxisValue(MotionEvent.AXIS_HAT_Y));
-        if (!queued) { queued=true; handler.postDelayed(() -> { queued=false; write(); },8); }
+        // Shared page: publish now (a memory write). File fallback: coalesce to one write per 8 ms.
+        if (channel!=null) write();
+        else if (!queued) { queued=true; handler.postDelayed(() -> { queued=false; write(); },8); }
         return true;
     }
 
@@ -144,6 +149,7 @@ final class PadBridge {
     }
 
     private void write() {
+        if(channel!=null){publishShared();return;}
         StringBuilder text=new StringBuilder();
         text.append("input_mobile=").append(mobileControls?1:0).append(' ');
         text.append("sensor_mode=").append(sensorMode?1:0).append(' ');
@@ -172,5 +178,25 @@ final class PadBridge {
             }
             if (!temp.renameTo(state)) throw new java.io.IOException("Cannot publish controller state");
         } catch (java.io.IOException ex) { android.util.Log.e("inFAMOUS Second Son", "Controller bridge",ex); }
+    }
+
+    /** Same state as the text file above, as one InputChannel publication. */
+    private void publishShared(){
+        int flags=(mobileControls?InputChannel.F_MOBILE:0)|InputChannel.F_SENSOR_MODE_SET|(sensorMode?InputChannel.F_SENSOR_MODE:0)
+            |(dpadSwipe?InputChannel.F_DPAD_SWIPE:0)|(menuMode?InputChannel.F_MENU:0)|(automaticMode?InputChannel.F_AUTO:0);
+        boolean finger=touchDown&&(automaticMode||!menuMode);
+        if(finger)flags|=InputChannel.F_FINGER;
+        int leftTrigger=Math.max(l2,virtualL2), rightTrigger=Math.max(r2,virtualR2);
+        int bits=0;
+        Set<String> all=new LinkedHashSet<>(keys); all.addAll(virtualKeys);
+        for(String key:all){
+            if((key.equals("l2")&&leftTrigger>0)||(key.equals("r2")&&rightTrigger>0))continue;
+            bits|=InputChannel.buttonBit(key);
+        }
+        if(hatX<0)bits|=InputChannel.buttonBit("left"); if(hatX>0)bits|=InputChannel.buttonBit("right");
+        if(hatY<0)bits|=InputChannel.buttonBit("up"); if(hatY>0)bits|=InputChannel.buttonBit("down");
+        channel.pad(flags,bits,virtualLeftActive?virtualLx:lx,virtualLeftActive?virtualLy:ly,
+            virtualRightActive?virtualRx:rx,virtualRightActive?virtualRy:ry,leftTrigger,rightTrigger,
+            finger?touchX:960,finger?touchY:471,touchId);
     }
 }

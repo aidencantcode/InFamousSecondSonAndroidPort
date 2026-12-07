@@ -59,6 +59,11 @@ jobs:
           mkdir -p out/android-bionic-classes
           javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_HOME/platforms/android-35/android.jar" \
             -d out/android-bionic-classes android/app/src/ro/cobrabm/fexdroid/*.java
+      - name: Phone motion and shared input page (C unit test)
+        run: |
+          mkdir -p out
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Iport/src port/tests/test_phone_motion.c -lm -o out/test_phone_motion
+          ./out/test_phone_motion
       - name: Runtime unit tests (Python)
         continue-on-error: true
         run: |
@@ -80,11 +85,11 @@ jobs:
           echo "ISS_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
           echo "ISS_BIONIC_HEADERS=$CONDA_PREFIX" >> "$GITHUB_ENV"
           bash ci/setup-deps.sh "$CONDA_PREFIX"
-      - name: Bloodframe and PKG extractor
+      # Bloodframe (optional LSFG frame generation) is skipped: its dxbc submodule is no longer
+      # public. The renderer dlopens it only when frame generation is enabled.
+      - name: PKG extractor
         shell: bash -el {0}
-        run: |
-          bash tools/android/bionic/build_bloodframe.sh
-          bash tools/android/bionic/build_pkg.sh
+        run: bash tools/android/bionic/build_pkg.sh
       - name: Pinned Turnip drivers (gen8 for Adreno 8xx, gen7)
         shell: bash -el {0}
         run: |

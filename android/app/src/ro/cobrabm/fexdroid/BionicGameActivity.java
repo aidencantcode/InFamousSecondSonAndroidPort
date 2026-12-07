@@ -28,6 +28,8 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
  private float edgeX,edgeY;
  private android.app.AlertDialog graffitiGuideDialog;
  private PadBridge pad;
+ private InputChannel input;
+ private MotionSensors motion;
  private AudioBridge audio;
  private final Handler main=new Handler(Looper.getMainLooper());
  private final ExecutorService worker=Executors.newSingleThreadExecutor();
@@ -50,9 +52,17 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
   try{FramegenSettings.write(this);BionicPerformanceSettings.write(this);}catch(IOException e){record(e.toString());}
   new File(base,"framegen.stats").delete();
   try(FileOutputStream out=new FileOutputStream(new File(files,"iss.log"),true)){
-   out.write("inFAMOUS Second Son — Daedalus 0.2 · Android Bionic\n".getBytes(StandardCharsets.UTF_8));
+   out.write("InFamousSecondSonAndroidPort 0.3 · Android Bionic\n".getBytes(StandardCharsets.UTF_8));
   }catch(Exception ignored){}
   pad=new PadBridge(new File(base,"android-pad.state"));
+  // Shared-memory pad + motion page (iss_input_shm.h); the state file stays as the fallback.
+  input=new InputChannel(new File(base,"input.shm"));
+  if(input.open()){
+   pad.setChannel(input);
+   motion=new MotionSensors(this,input);
+   motion.applySettings(getSharedPreferences("iss",0));
+   record("Input: shared memory; motion sensors "+(motion.available()?"available":"missing"));
+  }else{input=null;record("Input: state file (shared memory unavailable)");}
   audio=new AudioBridge(new File(base,"audio.fifo"));
   frame=new FrameLayout(this);frame.setBackgroundColor(0xff000000);
   surface=new SurfaceView(this);frame.addView(surface);
@@ -108,6 +118,7 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
   e.put("ISS_SCREEN_W",dimensions[0]);e.put("ISS_SCREEN_H",dimensions[1]);
   e.put("ISS_PRESENT_SOCKET",base+"/present.sock");
   e.put("TLG_PAD_FILE",base+"/android-pad.state");
+  if(input!=null)e.put("ISS_INPUT_SHM",input.path());
   e.put("TLG_SHOW_FPS","0");
   e.put("TLG_ANDROID_FPS_ONLY","1");
   android.content.SharedPreferences prefs=getSharedPreferences("iss",0);
@@ -250,10 +261,21 @@ public final class BionicGameActivity extends Activity implements SurfaceHolder.
  @Override protected void onPause(){
   super.onPause();if(menu!=null)menu.pause();
   if(pad!=null)pad.reset();if(audio!=null)audio.pause();
+  if(motion!=null)motion.stop();
+ }
+ /** Motion settings changed in a menu: pushed to the game at once, sensors started/stopped. */
+ void motionSettingsChanged(){
+  if(motion==null)return;
+  motion.applySettings(getSharedPreferences("iss",0));
+  motion.stop();motion.start();
+ }
+ @Override public void onConfigurationChanged(android.content.res.Configuration c){
+  super.onConfigurationChanged(c);if(motion!=null)motion.displayRotated();
  }
  @Override protected void onResume(){
   super.onResume();applyFullscreen();
   if(audio!=null)audio.resume();if(menu!=null)menu.resume();
+  if(motion!=null)motion.start();
  }
  @Override protected void onDestroy(){
   synchronized(this){destroyed=true;if(game!=null)game.destroyForcibly();}

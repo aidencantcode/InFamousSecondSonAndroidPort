@@ -81,9 +81,38 @@ final class BionicPlayerMenu {
     public void onStartTrackingTouch(SeekBar s){}public void onStopTrackingTouch(SeekBar s){}
    });
   }
+  final java.util.function.Consumer<android.content.SharedPreferences.Editor> saveMotion=motionSection(a,l,p);
   CheckBox swap=new CheckBox(a);swap.setText(AppLanguage.text("Swap □ / △", "Trocar □ / △"));swap.setChecked(p.getBoolean("swap_square_triangle",false));l.addView(swap);
   TextView help=new TextView(a);help.setText(AppLanguage.text("Automatic mode reads the game menu state. In menus, D-pad and X work normally, even with graffiti mode enabled. Gameplay mapping returns when the menu closes. If this executable is unsupported, Start/Options is the fallback.\n\nTap AUTO/MENU/GAME or hold L1 + R1 and tap Start to cycle the input override without pressing Start in the game. Pressing Start normally returns to Automatic.\n\nIn Game, hold a direction for gradual swipes, or drag the swipepad. Tap or hold inside it to press both ends and lift the car. Edit the layout to move/resize controls.", "O modo Automático lê o estado do menu do jogo. Nos menus, D-pad e X funcionam normalmente, mesmo com o grafite ativado. O mapeamento de jogo volta quando o menu fecha. Se o executável não for compatível, Start/Options é a alternativa.\n\nToque em AUTO/MENU/JOGO ou segure L1 + R1 e aperte Start para alternar o modo sem enviar Start ao jogo. Apertar Start normalmente volta ao Automático.\n\nEm Jogo, segure uma direção para swipes graduais ou arraste no swipepad. Toque ou segure dentro dele para pressionar as duas pontas e levantar o carro. Edite o layout para mover/redimensionar os controles."));l.addView(help);
-  new AlertDialog.Builder(a).setTitle(AppLanguage.text("Controls", "Controles")).setView(controlScroll(a,l)).setNegativeButton(AppLanguage.text("Cancel", "Cancelar"),null).setPositiveButton(AppLanguage.text("Apply", "Aplicar"),(d,w)->{p.edit().putFloat("camera_sensitivity",sensitivityValues[0]).putFloat("spray_sensitivity",sensitivityValues[1]).putBoolean("mobile_controls",mobile.isChecked()).putBoolean("dpad_swipe",swipe.isChecked()).putBoolean("swap_square_triangle",swap.isChecked()).putBoolean(mobile.isChecked()?"mobile_swipepad_enabled":"swipepad_enabled",surface.isChecked()).apply();if(pad!=null){pad.setSwapFaceButtons(swap.isChecked());pad.setDpadSwipe(swipe.isChecked());}if(updated!=null)updated.run();}).show();
+  new AlertDialog.Builder(a).setTitle(AppLanguage.text("Controls", "Controles")).setView(controlScroll(a,l)).setNegativeButton(AppLanguage.text("Cancel", "Cancelar"),null).setPositiveButton(AppLanguage.text("Apply", "Aplicar"),(d,w)->{p.edit().putFloat("camera_sensitivity",sensitivityValues[0]).putFloat("spray_sensitivity",sensitivityValues[1]).putBoolean("mobile_controls",mobile.isChecked()).putBoolean("dpad_swipe",swipe.isChecked()).putBoolean("swap_square_triangle",swap.isChecked()).putBoolean(mobile.isChecked()?"mobile_swipepad_enabled":"swipepad_enabled",surface.isChecked()).apply();android.content.SharedPreferences.Editor motionEdit=p.edit();saveMotion.accept(motionEdit);motionEdit.apply();if(a instanceof BionicGameActivity)((BionicGameActivity)a).motionSettingsChanged();if(pad!=null){pad.setSwapFaceButtons(swap.isChecked());pad.setDpadSwipe(swipe.isChecked());}if(updated!=null)updated.run();}).show();
+ }
+ /** Motion controls (MotionSensors): the device's gyro and accelerometer as the DualShock 4's. */
+ private static java.util.function.Consumer<android.content.SharedPreferences.Editor> motionSection(Activity a,LinearLayout l,android.content.SharedPreferences p){
+  TextView title=new TextView(a);title.setText(AppLanguage.text("Motion controls (spray can)","Controles de movimento (lata de spray)"));title.setTextSize(16);title.setPadding(0,24,0,4);l.addView(title);
+  TextView help=new TextView(a);help.setText(AppLanguage.text("Automatic: tilt the device sideways to hold the can on its side, shake it to rattle the can, and turn it to aim. Raw: the sensors go to the game exactly like a DualShock 4's.","Automático: incline o aparelho para segurar a lata de lado, sacuda para chacoalhar e gire para mirar. Bruto: os sensores vão ao jogo como os de um DualShock 4."));l.addView(help);
+  RadioGroup modes=new RadioGroup(a);modes.setOrientation(0);
+  String[] names={AppLanguage.text("Off","Desligado"),AppLanguage.text("Automatic","Automático"),AppLanguage.text("Raw DS4","DS4 bruto")};
+  for(int i=0;i<3;++i){RadioButton r=new RadioButton(a);r.setText(names[i]);r.setId(1000+i);modes.addView(r);}
+  modes.check(1000+p.getInt(MotionSensors.PREF_MODE,InputChannel.MOTION_AUTO));l.addView(modes);
+  final int[] values={p.getInt(MotionSensors.PREF_AIM,100),Math.max(25,Math.min(300,Math.round(10000f/Math.max(1,p.getInt(MotionSensors.PREF_SHAKE,100))))),p.getInt(MotionSensors.PREF_ROLL,40)};
+  String[] captions={AppLanguage.text("Gyro aim","Mira pelo giroscópio"),AppLanguage.text("Shake strength needed (lower = easier)","Força da sacudida (menor = mais fácil)"),AppLanguage.text("Tilt to hold the can","Inclinação para segurar a lata")};
+  int[][] ranges={{25,300},{25,300},{20,70}};String[] units={"%","%","°"};
+  for(int k=0;k<3;++k){
+   final int index=k;final String caption=captions[k],unit=units[k];final int min=ranges[k][0];
+   TextView c=new TextView(a);c.setText(caption+" · "+values[k]+unit);l.addView(c);
+   SeekBar s=new SeekBar(a);s.setMax(ranges[k][1]-min);s.setProgress(values[k]-min);l.addView(s);
+   s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+    public void onProgressChanged(SeekBar b,int progress,boolean user){values[index]=progress+min;c.setText(caption+" · "+values[index]+unit);}
+    public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}
+   });
+  }
+  CheckBox invertX=new CheckBox(a);invertX.setText(AppLanguage.text("Invert aim left/right","Inverter mira esquerda/direita"));invertX.setChecked(p.getBoolean(MotionSensors.PREF_INVERT_X,false));l.addView(invertX);
+  CheckBox invertY=new CheckBox(a);invertY.setText(AppLanguage.text("Invert aim up/down","Inverter mira cima/baixo"));invertY.setChecked(p.getBoolean(MotionSensors.PREF_INVERT_Y,false));l.addView(invertY);
+  CheckBox swapSide=new CheckBox(a);swapSide.setText(AppLanguage.text("Swap tilt sides","Trocar os lados da inclinação"));swapSide.setChecked(p.getBoolean(MotionSensors.PREF_SWAP,false));l.addView(swapSide);
+  // Shake slider reads as "strength needed": the game-side gain is its inverse.
+  return e->e.putInt(MotionSensors.PREF_MODE,Math.max(0,modes.getCheckedRadioButtonId()-1000)).putInt(MotionSensors.PREF_AIM,values[0])
+   .putInt(MotionSensors.PREF_SHAKE,Math.round(10000f/values[1])).putInt(MotionSensors.PREF_ROLL,values[2])
+   .putBoolean(MotionSensors.PREF_INVERT_X,invertX.isChecked()).putBoolean(MotionSensors.PREF_INVERT_Y,invertY.isChecked()).putBoolean(MotionSensors.PREF_SWAP,swapSide.isChecked());
  }
  private static ScrollView controlScroll(Activity a,View content){ScrollView scroll=new ScrollView(a);scroll.addView(content);return scroll;}
  void apply(){if(activity instanceof BionicGameActivity)((BionicGameActivity)activity).updateDisplayRate();HudConfig c=HudConfig.load(hudFile);hud.setConfiguration(c);hud.setActive(c.enabled);pad.setSwapFaceButtons(activity.getSharedPreferences("iss",0).getBoolean("swap_square_triangle",false));pad.setDpadSwipe(activity.getSharedPreferences("iss",0).getBoolean("dpad_swipe",true));controls.applyPreferences();controls.setVisibility(!open&&activity.getSharedPreferences("iss",0).getBoolean("controller_overlay",true)?View.VISIBLE:View.GONE);}
