@@ -15,6 +15,7 @@
 # Ferramentas de terceiros (Ghidra, JDK, GhidraOrbis): instaladas localmente
 /tools/*
 !/tools/android/
+!/tools/wsl/
 
 # Saída bruta de descompilação (código derivado do jogo) e caches do REA/Ghidra
 analysis/raw/
