@@ -2767,9 +2767,13 @@ int main(int argc, char **argv) {
     }
 #endif
     if (gpu_enabled) install_iss_native_resolution(app0, segments, ns, size);
+#ifdef GUEST_CPU_NATIVE
+    /* PC hooks whose stubs call or jump to host C functions directly: not FEX/AOT-safe until
+     * routed through guest_cpu_host_function(). Android (v0.2) never installed them. */
     if (features) install_iss_native_live_trace(app0, segments, ns, size);
     if (features) install_iss_hud_corners(app0, segments, ns, size);
     if (features) install_iss_hud_trace(app0, segments, ns, size);
+#endif
     if (features) install_iss_camera_speed(app0, segments, ns, size);
     if (features) install_iss_pitch_safeguard(app0, segments, ns, size);
 #ifdef GUEST_CPU_NATIVE
@@ -2798,10 +2802,18 @@ int main(int argc, char **argv) {
         }
     }
 #endif
+#ifdef GUEST_CPU_NATIVE
+    /* PC hooks whose stubs call or jump to host C functions directly: not FEX/AOT-safe until
+     * routed through guest_cpu_host_function(). Android (v0.2) never installed them. */
     if (features) install_iss_mouse_aim(app0, segments, ns, size);
     if (features) install_iss_trophies(app0, segments, ns, size);
+#endif
     gameplay_shard_provenance("post-runtime-isa-redzone",size);
+#ifdef GUEST_CPU_NATIVE
     if (features) install_iss_gameplay(app0, segments, ns, size, karma_before_runtime_rewrites);
+#else
+    (void)karma_before_runtime_rewrites;
+#endif
     /* Not a feature: the game cannot light the city without it, so it stays on with ISS_VANILLA. */
     if (gpu_enabled) install_iss_install_gate(app0, size);
     if (gpu_enabled) install_iss_exposure_page_align(app0, size); /* after the native exposure sizes */
