@@ -1,5 +1,5 @@
 /* Phone motion (iss_phone_motion.h) and the shared input page (iss_input_shm.h), without a device.
- * cc -std=c11 -Wall -Wextra -Werror -Iport/src port/tests/test_phone_motion.c -lm */
+ * cc -std=gnu11 -Wall -Wextra -Werror -Iport/src port/tests/test_phone_motion.c -lm */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

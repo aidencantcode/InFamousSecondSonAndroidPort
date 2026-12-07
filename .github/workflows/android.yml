@@ -62,7 +62,7 @@ jobs:
       - name: Phone motion and shared input page (C unit test)
         run: |
           mkdir -p out
-          cc -std=c11 -O2 -Wall -Wextra -Werror -Iport/src port/tests/test_phone_motion.c -lm -o out/test_phone_motion
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iport/src port/tests/test_phone_motion.c -lm -o out/test_phone_motion
           ./out/test_phone_motion
       - name: Runtime unit tests (Python)
         continue-on-error: true
